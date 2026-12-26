@@ -1,0 +1,125 @@
+namespace bloodspill
+
+const MAX_PARTIAL: u64 = 262144
+const MAX_HELD: u64 = 4194304
+const TAIL: u64 = 16384
+
+@derive(Copy, Eq)
+priv enum KeyState { Outside, Header, Body }
+
+/// One byte stream on its way through a redactor. Complete lines go out at once. An unfinished
+/// line waits, because the rest of a secret can still arrive in the next chunk.
+pub struct Stream { partial: std.bytes.Bytes, state: KeyState, plain: std.bytes.Bytes }
+
+pub fn Stream.new() -> Stream { Stream { partial: std.bytes.Bytes.new(), state: .Outside, plain: std.bytes.Bytes.new() } }
+
+/// Takes the next chunk and appends what can go out.
+pub fn Stream.push(mut s: Stream, chunk: [u8], mut r: Redactor, mut out: std.bytes.Bytes) {
+    let end = chunk.len()
+    while end > 0 && chunk[end - 1] != '\n' && chunk[end - 1] != '\r' { end -= 1 }
+    if end > 0 {
+        s.partial.push_bytes(chunk[..end])
+        s.redact_lines(s.partial.len(), mut r, mut out)
+        s.partial.clear()
+    }
+    s.partial.push_bytes(chunk[end..])
+    if s.partial.len() > MAX_PARTIAL { s.release_long(mut r, mut out) }
+}
+
+/// Redacts the rest, at the end of the stream.
+pub fn Stream.finish(mut s: Stream, mut r: Redactor, mut out: std.bytes.Bytes) {
+    s.redact_lines(s.partial.len(), mut r, mut out)
+    s.partial.clear()
+}
+
+/// Releases a prompt or progress text once its line has been idle, if nothing in it looks
+/// sensitive. The last word stays, because it can be the start of a token.
+pub fn Stream.release_idle(mut s: Stream, mut r: Redactor, mut out: std.bytes.Bytes) {
+    if s.state != .Outside || may_hold_secret(s.partial) { return }
+    let to = s.partial.len()
+    while to > 0 && !is_space(s.partial.byte(to - 1)) { to -= 1 }
+    if to == 0 { return }
+    r.sink.counts = false
+    r.redact(s.partial.view_range(0, to))
+    r.sink.counts = true
+    if !std.bytes.eq(r.text, s.partial.view_range(0, to)) { return }
+    out.push_bytes(r.text)
+    s.partial.consume(to)
+}
+
+priv fn may_hold_secret(t: [u8]) -> bool {
+    for i in 0..t.len() {
+        if t[i] == ':' && has_at(t, i, "://") { return true }
+        if is_letter(t[i]) && match_word_any_case(t, i, "key token secret pass pwd bearer basic cookie auth credential eyj sig", false) != NONE { return true }
+    }
+    false
+}
+
+/// Releases most of a very long line at a place where no secret crosses the cut.
+pub fn Stream.release_long(mut s: Stream, mut r: Redactor, mut out: std.bytes.Bytes) {
+    let size = s.partial.len()
+    r.sink.counts = false
+    r.redact(s.partial)
+    let whole = r.text.clone()
+    let cut = size - TAIL
+    for _ in 0..8u64 {
+        r.redact(s.partial.view_range(0, cut))
+        let head = r.text.clone()
+        r.redact(s.partial.view_range(cut, size))
+        if head.len() + r.text.len() == whole.len() && std.bytes.starts_with(whole, head) && std.bytes.ends_with(whole, r.text) {
+            r.sink.counts = true
+            r.redact(s.partial.view_range(0, cut))
+            out.push_bytes(r.text)
+            s.partial.consume(cut)
+            return
+        }
+        cut -= TAIL
+    }
+    r.sink.counts = true
+    if size < MAX_HELD { return }
+    r.redact(s.partial)
+    out.push_bytes(r.text)
+    s.partial.clear()
+}
+
+/// Redacts whole lines and hides the body of a private key that spans lines.
+pub fn Stream.redact_lines(mut s: Stream, to: u64, mut r: Redactor, mut out: std.bytes.Bytes) {
+    if to == 0 { return }
+    let keys = r.has(SECRETS_KEYS)
+    if !keys || (s.state == .Outside && !contains(s.partial, "PRIVATE KEY")) {
+        r.redact(s.partial)
+        out.push_bytes(r.text)
+        return
+    }
+    let from: u64 = 0
+    while from < to {
+        let end = std.bytes.find_byte(s.partial, from, to, '\n')
+        if end < to { end += 1 }
+        let line = s.partial.view_range(from, end)
+        from = end
+        if s.state == .Outside || !is_hidden_line(line, s.state) {
+            s.plain.push_bytes(line)
+            s.state = if opens_key(line) { .Header } else { .Outside }
+        } else if s.state == .Header && is_key_header(line) {
+            s.plain.push_bytes(line)
+        } else {
+            if s.state == .Header {
+                r.redact(s.plain)
+                out.push_bytes(r.text)
+                s.plain.clear()
+                out.push_str("[REDACTED:PRIVATE_KEY]\n")
+                if r.sink.counts { r.sink.tally(KEY_LABEL) }
+            }
+            s.state = .Body
+        }
+    }
+    r.redact(s.plain)
+    out.push_bytes(r.text)
+    s.plain.clear()
+}
+
+priv fn is_hidden_line(line: [u8], state: KeyState) -> bool {
+    if closes_key(line) { return false }
+    if state == .Header && is_key_header(line) { return true }
+    is_key_body(line) || (state == .Body && is_last_key_line(line))
+}

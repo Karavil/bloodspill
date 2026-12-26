@@ -1,0 +1,298 @@
+namespace bloodspill
+
+const SECRET_NAMES: str = "KEY KEYS TOKEN TOKENS SECRET SECRETS PASSWORD PASSWD PASSPHRASE PWD CREDENTIALS DATABASE_URL DSN"
+const PUBLIC_NAME_ENDS: str = "_ID _FILE _PATH _DIR _NAME _ALIAS _HOST _REGION _ARN"
+
+pub struct KnownSecret { label: std.bytes.Bytes, value: std.bytes.Bytes }
+
+/// The secret values this machine holds, in every form in which a command can print them.
+pub struct KnownSecrets { list: Vec<KnownSecret>, starts: Prefilter, groups: Vec<Vec<u64>> }
+
+pub fn KnownSecrets.new() -> KnownSecrets { KnownSecrets { list: [], starts: Prefilter.new(), groups: [] } }
+
+pub fn copy_bytes(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    b.push_bytes(t)
+    b
+}
+
+/// Whether the variable name says that its value is secret, such as API_KEY or DB_PASSWORD_PROD.
+pub fn is_secret_variable(name: [u8]) -> bool {
+    let words: [u8] = SECRET_NAMES
+    let i: u64 = 0
+    while i < words.len() {
+        let from = i
+        while i < words.len() && words[i] != ' ' { i += 1 }
+        let word = words[from..i]
+        let at = std.bytes.find(name, 0, name.len(), word)
+        while at < name.len() {
+            let end = at + word.len()
+            if end == name.len() { return true }
+            if name[end] == '_' && end + 1 < name.len() {
+                let same = true
+                for c in name[end..] {
+                    if !(is_upper(c) || is_digit(c) || c == '_') { same = false }
+                }
+                if same { return true }
+            }
+            at = std.bytes.find(name, at + 1, name.len(), word)
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_public_variable(name: [u8]) -> bool {
+    std.bytes.eq(name, "PWD") || std.bytes.eq(name, "OLDPWD") || contains(name, "PUBLIC") || contains(name, "PUBLISHABLE")
+        || ends_with_one_of(name, PUBLIC_NAME_ENDS, false)
+}
+
+/// Whether the value is long and unusual enough to hide wherever it appears.
+priv fn is_distinctive(v: [u8]) -> bool {
+    if v.len() < 8 || is_placeholder(v) || is_path(v) { return false }
+    let plain_number = true
+    let at_sign = false
+    for c in v {
+        if !(is_digit(c) || c == '.' || c == ',' || c == ':' || c == '-') { plain_number = false }
+        if c == '@' { at_sign = true }
+    }
+    if plain_number && v.len() < 12 { return false }
+    if !at_sign && has_url_scheme(v) { return false }
+    v.len() >= 24 || !is_readable(v)
+}
+
+pub fn KnownSecrets.push(mut k: KnownSecrets, label: [u8], value: [u8]) {
+    for s in k.list {
+        if std.bytes.eq(s.value, value) { return }
+    }
+    k.list.push(KnownSecret { label: copy_bytes(label), value: copy_bytes(value) })
+}
+
+/// Adds a value with its JSON, URL-encoded, and base64 forms. A base64 form exists for each
+/// place the value can start in a group of three bytes.
+pub fn KnownSecrets.add(mut k: KnownSecrets, label: [u8], value: [u8]) {
+    if !is_distinctive(value) { return }
+    k.push(label, value)
+    let form = std.bytes.Bytes.with_capacity(value.len() * 3)
+    push_json_escaped(mut form, value)
+    k.push(label, form)
+    form.clear()
+    push_url_encoded(mut form, value)
+    k.push(label, form)
+    for skip in 0..3u64 {
+        let size = (value.len() - skip) / 3 * 3
+        if size >= 9 {
+            for for_url in [false, true] {
+                form.clear()
+                push_base64(mut form, value[skip..skip + size], for_url)
+                k.push(label, form)
+            }
+        }
+    }
+}
+
+/// Appends the text as the inside of a JSON string.
+pub fn push_json_escaped(mut out: std.bytes.Bytes, t: [u8]) {
+    for c in t {
+        let short: u8 = match c {
+            '"' => '"',
+            '\\' => '\\',
+            '\n' => 'n',
+            '\r' => 'r',
+            '\t' => 't',
+            8 => 'b',
+            12 => 'f',
+            _ => 0,
+        }
+        if short != 0 {
+            out.push_byte('\\')
+            out.push_byte(short)
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn push_url_encoded(mut out: std.bytes.Bytes, t: [u8]) {
+    for c in t {
+        if is_name(c) || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+priv fn trim_space(v: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = v.len()
+    while from < to && is_space(v[from]) { from += 1 }
+    while to > from && is_space(v[to - 1]) { to -= 1 }
+    v[from..to]
+}
+
+/// Adds the text after each "marker" up to the next space, or up to "stop" when it is not 0.
+priv fn KnownSecrets.add_after(mut k: KnownSecrets, label: str, file: [u8], marker: str, stop: u8) {
+    let at = find(file, 0, marker)
+    while at != NONE {
+        let from = at + marker.len()
+        let to = from
+        while to < file.len() && !is_space(file[to]) && (stop == 0 || file[to] != stop) { to += 1 }
+        if to > from && (stop == 0 || (to < file.len() && file[to] == stop)) { k.add(label, file[from..to]) }
+        at = find(file, from, marker)
+    }
+}
+
+/// Adds the passwords of a git-credentials file: scheme://user:password@host.
+pub fn KnownSecrets.add_git_credentials(mut k: KnownSecrets, file: [u8]) {
+    let at = find(file, 0, "://")
+    while at != NONE {
+        let colon = at + 3
+        while colon < file.len() && file[colon] != ':' && !is_space(file[colon]) { colon += 1 }
+        let to = colon + 1
+        while to < file.len() && file[to] != '@' && !is_space(file[to]) { to += 1 }
+        if to > colon + 1 && to < file.len() && file[colon] == ':' && file[to] == '@' { k.add("GIT_CREDENTIAL", file[colon + 1..to]) }
+        at = find(file, at + 3, "://")
+    }
+}
+
+/// Adds the credentials in "Authorization: SCHEME VALUE" lines of a git config file.
+pub fn KnownSecrets.add_git_headers(mut k: KnownSecrets, file: [u8]) {
+    for i in 0..file.len() {
+        if to_lower(file[i]) == 'a' && has_at_any_case(file, i, "authorization: ") {
+            let from = i + 15
+            while from < file.len() && is_word(file[from]) { from += 1 }
+            let to = from + 1
+            while to < file.len() && !is_space(file[to]) { to += 1 }
+            if from < file.len() && file[from] == ' ' && to > from + 1 { k.add("GIT_CREDENTIAL", file[from + 1..to]) }
+        }
+    }
+}
+
+pub fn KnownSecrets.add_gh_hosts(mut k: KnownSecrets, file: [u8]) { k.add_after("GITHUB_TOKEN", file, "oauth_token: ", 0) }
+
+pub fn KnownSecrets.add_token_file(mut k: KnownSecrets, name: [u8], file: [u8]) {
+    k.add(name[..name.len() - 5], trim_space(file))
+}
+
+/// Whether a project env file exports "name".
+priv fn exports_name(project: [u8], name: [u8]) -> bool {
+    let at = std.bytes.find(project, 0, project.len(), name)
+    while at < project.len() {
+        let end = at + name.len()
+        if end < project.len() && project[end] == '=' && at >= 7 && has_at(project, at - 7, "export ") && (at == 7 || project[at - 8] == '\n') { return true }
+        at = std.bytes.find(project, at + 1, project.len(), name)
+    }
+    false
+}
+
+/// Adds the variable if its name is secret or if the project env file exports it. Each long line
+/// of a value with several lines is hidden on its own too.
+pub fn KnownSecrets.add_variable(mut k: KnownSecrets, name: [u8], value: [u8], project: [u8]) {
+    if value.len() == 0 || is_public_variable(name) { return }
+    if !is_secret_variable(name) && !exports_name(project, name) { return }
+    k.add(name, value)
+    if !contains(value, "\n") { return }
+    let from: u64 = 0
+    for i in 0..=value.len() {
+        if i == value.len() || value[i] == '\n' {
+            if i - from >= 16 && !has_at(value, from, "-----") { k.add(name, value[from..i]) }
+            from = i + 1
+        }
+    }
+}
+
+@inline
+priv fn hash_start(t: [u8], at: u64) -> u64 { ((t[at].to_u64() * 7) ^ (t[at + 1].to_u64() * 31) ^ (t[at + 2].to_u64() * 131)) & 63 }
+
+/// Builds the search index. Call it once, after the last add.
+pub fn KnownSecrets.index(mut k: KnownSecrets) {
+    k.list.sort_by { a, b => b.value.len().cmp(a.value.len()) }
+    k.starts = Prefilter.new()
+    k.groups = []
+    for _ in 0..64u64 { k.groups.push([]) }
+    for i in 0..k.list.len() {
+        let v = k.list[i].value.view_of()
+        let group = hash_start(v, 0)
+        k.starts.add(v[0], v[1], v[2], group)
+        k.groups[group].push(i)
+    }
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn KnownSecrets.hide_at(k: KnownSecrets, t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    if k.starts.groups_at(t, at) != 0 {
+        for i in k.groups[hash_start(t, at)] {
+            let value = k.list[i].value.view_of()
+            if t.len() - at >= value.len() && std.bytes.eq(t[at..at + value.len()], value) {
+                next = at + value.len()
+                s.hide(t, at, next, k.list[i].label)
+                break
+            }
+        }
+    }
+    next
+}
+
+/// Hides every known value. The longest one that starts at a place wins.
+pub fn KnownSecrets.hide(k: KnownSecrets, t: [u8], mut s: Sink) {
+    if k.list.len() == 0 { return }
+    let at: u64 = 0
+    while at + 2 < t.len() {
+        at = k.hide_at(t, at, mut s)
+    }
+}
+
+/// Hides known values and private keys inside base64 that is wrapped over several lines.
+pub fn KnownSecrets.hide_wrapped(k: KnownSecrets, t: [u8], mut s: Sink, mut scratch: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < t.len() {
+        if !is_base64(t[i]) {
+            i += 1
+        } else {
+            let from = i
+            while i < t.len() && is_base64(t[i]) { i += 1 }
+            let to = from
+            while i - to >= 60 && i - to <= 76 && ends_line(t, i) {
+                to = if t[i] == '\r' { i + 2 } else { i + 1 }
+                i = to
+                while i < t.len() && is_base64(t[i]) { i += 1 }
+            }
+            if to > from {
+                let most = i + 2
+                while i < t.len() && i < most && t[i] == '=' { i += 1 }
+                decode_base64(t[from..i], mut scratch)
+                let end = if t[i - 1] == '\n' { i - 1 } else { i }
+                if k.find_inside(scratch) is .Some(found) {
+                    s.hide(t, from, end, k.list[found].label)
+                } else if contains(scratch, "PRIVATE KEY-----") {
+                    s.hide(t, from, end, KEY_LABEL)
+                }
+            }
+        }
+    }
+}
+
+priv fn ends_line(t: [u8], at: u64) -> bool {
+    at < t.len() && (t[at] == '\n' || (t[at] == '\r' && at + 1 < t.len() && t[at + 1] == '\n'))
+}
+
+priv fn KnownSecrets.find_inside(k: KnownSecrets, t: [u8]) -> Option<u64> {
+    if k.list.len() == 0 { return .None }
+    let at: u64 = 0
+    while at + 2 < t.len() {
+        if k.starts.groups_at(t, at) != 0 {
+            for i in k.groups[hash_start(t, at)] {
+                let value = k.list[i].value.view_of()
+                if t.len() - at >= value.len() && std.bytes.eq(t[at..at + value.len()], value) { return .Some(i) }
+            }
+        }
+        at += 1
+    }
+    .None
+}

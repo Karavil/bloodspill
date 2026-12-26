@@ -1,0 +1,99 @@
+/// C exports that let the TypeScript tests call the redactor in process.
+namespace bloodspill_ffi
+
+@export("bs_judge")
+pub fn judge(v: [u8]) -> i32 {
+    let bits: i32 = 0
+    if bloodspill.is_readable(v) { bits += 1 }
+    if bloodspill.is_random(v) { bits += 2 }
+    if bloodspill.is_placeholder(v) { bits += 4 }
+    if bloodspill.is_path(v) { bits += 8 }
+    if bloodspill.is_code_reference(v) { bits += 16 }
+    bits
+}
+
+/// Reads one length-prefixed field.
+priv fn read_field(t: [u8], mut at: u64) -> [u8] {
+    let size = std.bytes.load_u32_le(t, at).to_u64()
+    let from = at + 4
+    at = from + size
+    t[from..at]
+}
+
+/// "secrets" holds label and value fields that are matched as they are.
+priv fn build_redactor(secrets: [u8], categories: u32) -> bloodspill.Redactor {
+    let known = bloodspill.KnownSecrets.new()
+    let at: u64 = 0
+    while at < secrets.len() {
+        let label = read_field(secrets, mut at)
+        let value = read_field(secrets, mut at)
+        known.push(label, value)
+    }
+    known.index()
+    let settings = bloodspill.Settings.new()
+    settings.categories = categories
+    bloodspill.Redactor.new(move settings, move known)
+}
+
+priv fn put(result: [u8], mut out: [u8]) -> i64 {
+    if result.len() > out.len() { return -result.len().to_i64() }
+    for i in 0..result.len() { out[i] = result[i] }
+    result.len().to_i64()
+}
+
+@export("bs_redact")
+pub fn redact(secrets: [u8], categories: u32, input: [u8], mut out: [u8]) -> i64 {
+    let r = build_redactor(secrets, categories)
+    r.redact(input)
+    put(r.text, mut out)
+}
+
+/// Replays a script of stream calls and returns what the last one released. Each call is one
+/// byte (p = push, i = idle, e = end) and a field.
+@export("bs_stream")
+pub fn stream(secrets: [u8], categories: u32, script: [u8], mut out: [u8]) -> i64 {
+    let r = build_redactor(secrets, categories)
+    let s = bloodspill.Stream.new()
+    let released = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < script.len() {
+        let call = script[at]
+        at += 1
+        let chunk = read_field(script, mut at)
+        released.clear()
+        if call == 'p' { s.push(chunk, mut r, mut released) }
+        if call == 'i' { s.release_idle(mut r, mut released) }
+        if call == 'e' { s.finish(mut r, mut released) }
+    }
+    put(released, mut out)
+}
+
+/// Loads the known secrets of an environment of NAME=value fields and returns label and value fields.
+@export("bs_load")
+pub fn load(environment: [u8], directory: [u8], mut out: [u8]) -> i64 {
+    let entries: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < environment.len() { entries.push(bloodspill.copy_bytes(read_field(environment, mut at))) }
+    let path = std.bytes.to_str(directory) ?? ""
+    let result = std.bytes.Bytes.new()
+    provide { std.sys.Host } {
+        let known = bloodspill.load_known_secrets(entries, path)
+        for s in known.list {
+            result.push_u32_le(s.label.len().to_u32())
+            result.push_bytes(s.label)
+            result.push_u32_le(s.value.len().to_u32())
+            result.push_bytes(s.value)
+        }
+    }
+    put(result, mut out)
+}
+
+/// Runs a model over the text and returns the margin of each class for each byte as f32.
+@export("bs_score")
+pub fn score(model: [u8], text: [u8], mut out: [u8]) -> i64 {
+    let m = try { bloodspill.Model.parse(model)? } catch { bloodspill.BadModel { .. } => return -1 }
+    m.score(text)
+    let result = std.bytes.Bytes.new()
+    for i in 0..text.len() * bloodspill.CLASSES { result.push_u32_le(std.f32.to_bits(m.margins[i])) }
+    put(result, mut out)
+}

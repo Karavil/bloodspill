@@ -1,0 +1,12 @@
+{
+  "name": "bloodspill",
+  "displayName": "Bloodspill",
+  "version": "0.2.0",
+  "description": "Redacts secrets, and optionally personal data, from tool output before Claude reads it.",
+  "keywords": [
+    "security",
+    "secrets",
+    "pii",
+    "redaction"
+  ]
+}

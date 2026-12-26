@@ -1,0 +1,43 @@
+namespace bloodspill
+
+/// Finds words in text, 16 places at a time. For each place, "low" and "high" say which groups of
+/// words can have the byte there, by its low and its high four bits.
+pub struct WordScan { words: Vec<str>, low: [[u8; 16]; 3], high: [[u8; 16]; 3] }
+
+/// Each word needs at least three bytes, in lower case.
+pub fn WordScan.new(move words: Vec<str>) -> WordScan {
+    let low: [[u8; 16]; 3] = [[0; 16]; 3]
+    let high: [[u8; 16]; 3] = [[0; 16]; 3]
+    for word in words {
+        let group = 1u8 << (word.byte(0) & 7)
+        for k in 0..3u64 {
+            let c = word.byte(k) | 32
+            low[k][(c & 15).to_u64()] |= group
+            high[k][(c >> 4).to_u64()] |= group
+        }
+    }
+    WordScan { words: move words, low: low, high: high }
+}
+
+@inline(always)
+priv fn WordScan.find_groups(s: WordScan, t: [u8], at: u64, k: u64) -> simd<u8, 16> {
+    let v = std.simd.u8x16.load_slice(t, at + k) | std.simd.u8x16.splat(32)
+    let low = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(s.low[k]), v & std.simd.u8x16.splat(15))
+    let high = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(s.high[k]), (v >> 4) & std.simd.u8x16.splat(15))
+    low & high
+}
+
+/// The first place at or after "from" where one of the words can start, or t.len(). A place can be wrong.
+pub fn WordScan.find(s: WordScan, t: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 18 <= t.len() {
+        let groups = s.find_groups(t, at, 0) & s.find_groups(t, at, 1) & s.find_groups(t, at, 2)
+        let found = std.simd.boolx16.bitmask(groups != std.simd.u8x16.splat(0))
+        if found != 0 { return at + found.trailing_zeros().to_u64() }
+        at += 16
+    }
+    at
+}
+
+/// The end of the word that starts at "at" in any case, or NONE.
+pub fn WordScan.match_at(s: WordScan, t: [u8], at: u64) -> u64 { match_first_any_case(t, at, s.words) }

@@ -1,0 +1,11 @@
+Package {
+    name: "bloodspill"
+    version: "0.2.0"
+    entry: "bloodspill.main"
+    ffi: Ffi {
+        symbols: [
+            "fork", "pipe2", "poll", "read", "write", "close", "dup2", "isatty", "getpid", "signal", "sigprocmask", "signalfd", "kill", "waitpid", "syscall",
+            "execvp", "setenv", "_exit",
+        ]
+    }
+}

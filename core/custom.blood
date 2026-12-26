@@ -1,0 +1,59 @@
+namespace bloodspill
+
+const FUEL_PER_START: u64 = 100000
+
+/// A custom pattern with the bytes that a match can start with.
+pub struct CustomPattern { label: std.bytes.Bytes, pattern: Pattern, first: Class }
+
+/// Adds the bytes that a match from "step" on can start with.
+priv fn add_first(p: Pattern, step: u64, mut class: Class, mut seen: Vec<bool>) {
+    if seen[step] { return }
+    seen[step] = true
+    match p.steps[step] {
+        .Done => class.add_range(0, 255),
+        .Jump(to) => add_first(p, to, mut class, mut seen),
+        .Split(other) => {
+            add_first(p, step + 1, mut class, mut seen)
+            add_first(p, other, mut class, mut seen)
+        },
+        .Not(_) => add_first(p, step + 1, mut class, mut seen),
+        .Edge => add_first(p, step + 1, mut class, mut seen),
+        .Take { class: taken, least, .. } => {
+            class.add_all(taken)
+            if least == 0 { add_first(p, step + 1, mut class, mut seen) }
+        },
+    }
+}
+
+pub fn CustomPattern.new(label: [u8], move pattern: Pattern) -> CustomPattern {
+    let first = Class.empty()
+    let seen: Vec<bool> = []
+    for _ in 0..pattern.steps.len() { seen.push(false) }
+    add_first(pattern, 0, mut first, mut seen)
+    CustomPattern { label: copy_bytes(label), pattern: move pattern, first: first }
+}
+
+pub fn CustomPattern.hide(c: CustomPattern, t: [u8], mut s: Sink) {
+    let budget = t.len() * 2000 + 10000000
+    let at: u64 = 0
+    while at < t.len() && budget > 0 {
+        let next = at + 1
+        if c.first.has(t[at]) {
+            let fuel = std.num.min(FUEL_PER_START, budget)
+            budget -= fuel
+            let end = match_at(c.pattern, t, at, mut fuel)
+            budget += fuel
+            if end != NONE && end > at {
+                s.hide(t, at, end, c.label)
+                next = end
+            }
+        }
+        at = next
+    }
+}
+
+/// Whether the pattern matches the whole text.
+pub fn matches_whole(p: Pattern, t: [u8]) -> bool {
+    let fuel = FUEL_PER_START
+    match_at(p, t, 0, mut fuel) == t.len()
+}

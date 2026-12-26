@@ -1,0 +1,396 @@
+namespace bloodspill
+
+/// The last part of names such as "logo@2x.png" and "getty@tty1.service", which are not email addresses.
+const FILE_ENDINGS: str = "png jpg jpeg gif svg webp js jsx ts tsx json yaml yml txt css html log tgz service socket timer target slice mount"
+
+@inline
+priv fn is_email_byte(c: u8) -> bool { is_name(c) || c == '.' || c == '+' || c == '%' }
+
+/// The end of the domain that starts at "from", or NONE. A version such as "18.2.0-beta" is not a domain.
+priv fn match_domain(t: [u8], from: u64) -> u64 {
+    let to = from
+    while to < t.len() && (is_alnum(t[to]) || t[to] == '-' || t[to] == '.') { to += 1 }
+    while to > from && !is_alnum(t[to - 1]) { to -= 1 }
+    let labels: u64 = 0
+    let numbers: u64 = 0
+    let label = from
+    for i in from..=to {
+        if i == to || t[i] == '.' {
+            if i == label || t[label] == '-' || t[i - 1] == '-' { return NONE }
+            if is_digit(t[label]) && labels < 2 { numbers += 1 }
+            labels += 1
+            if i < to { label = i + 1 }
+        }
+    }
+    if labels < 2 || numbers == 2 || to - label < 2 { return NONE }
+    for c in t[label..to] {
+        if !is_letter(c) { return NONE }
+    }
+    if is_one_of_any_case(t[label..to], FILE_ENDINGS) { NONE } else { to }
+}
+
+/// Whether the name before the @ belongs to a URL or to an scp path such as git@host:org/repo.
+priv fn is_remote(t: [u8], from: u64, to: u64) -> bool {
+    if to + 1 < t.len() && t[to] == ':' && (is_name(t[to + 1]) || t[to + 1] == '/' || t[to + 1] == '~') { return true }
+    let i = from
+    while i > 0 && !is_space(t[i - 1]) && !is_quote(t[i - 1]) && t[i - 1] != '/' { i -= 1 }
+    i >= 3 && has_at(t, i - 3, "://")
+}
+
+/// Hides email addresses.
+pub fn hide_emails(t: [u8], mut s: Sink) {
+    let at = std.bytes.find_byte(t, 0, t.len(), '@')
+    while at < t.len() {
+        let next = at + 1
+        let from = at
+        while from > s.copied && at - from < 64 && is_email_byte(t[from - 1]) { from -= 1 }
+        while from < at && !is_alnum(t[from]) { from += 1 }
+        if from < at && t[at - 1] != '.' && at + 1 < t.len() {
+            let to = match_domain(t, at + 1)
+            if to != NONE {
+                let is_git = std.bytes.eq(t[from..at], "git")
+                if !is_git && !is_remote(t, from, to) && !is_in_domains(t[at + 1..to], s.allow.domains) { s.hide(t, from, to, "EMAIL") }
+                next = to
+            }
+        }
+        at = std.bytes.find_byte(t, next, t.len(), '@')
+    }
+}
+
+/// Whether the host is one of the domains or below one of them.
+pub fn is_in_domains(host: [u8], domains: Vec<std.bytes.Bytes>) -> bool {
+    for domain in domains {
+        let n = domain.len()
+        if n <= host.len() {
+            let same = true
+            for i in 0..n {
+                if to_lower(host[host.len() - n + i]) != to_lower(domain.byte(i)) { same = false }
+            }
+            if same && (n == host.len() || host[host.len() - n - 1] == '.') { return true }
+        }
+    }
+    false
+}
+
+/// Whether a number can start here, not in the middle of a word, a version, a path, or an ID.
+priv fn starts_number(t: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let c = t[at - 1]
+    if is_word(c) || c == '.' || c == '-' || c == '/' || c == '+' || c == '#' || c == '$' { return false }
+    !(c == ':' && at >= 2 && is_digit(t[at - 2]))
+}
+
+/// Whether a number can end here.
+priv fn ends_number(t: [u8], at: u64) -> bool {
+    if at >= t.len() { return true }
+    let c = t[at]
+    if is_word(c) || c == '-' || c == '/' { return false }
+    !((c == '.' || c == ':') && at + 1 < t.len() && is_digit(t[at + 1]))
+}
+
+priv fn count_digits(t: [u8], at: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && at + n < t.len() && is_digit(t[at + n]) { n += 1 }
+    n
+}
+
+priv fn read_digits(t: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { n = n * 10 + (t[at + i] - '0').to_u64() }
+    n
+}
+
+/// Hides Social Security numbers that the SSA can have issued.
+pub fn hide_ssns(t: [u8], mut s: Sink) {
+    let at: u64 = 0
+    while at + 11 <= t.len() {
+        let next = at + 1
+        if is_digit(t[at]) && t[at + 3] == '-' && t[at + 6] == '-' && starts_number(t, at) && count_digits(t, at, 3) == 3
+            && count_digits(t, at + 4, 2) == 2 && count_digits(t, at + 7, 4) == 4 && ends_number(t, at + 11) {
+            let area = read_digits(t, at, 3)
+            if area != 0 && area != 666 && area < 900 && read_digits(t, at + 4, 2) != 0 && read_digits(t, at + 7, 4) != 0 {
+                s.hide(t, at, at + 11, "SSN")
+                next = at + 11
+            }
+        }
+        at = next
+    }
+}
+
+/// Whether ten digits at "at" are a North American number: area and exchange start with 2 to 9.
+priv fn is_american(digits: [u8]) -> bool { digits[0] >= '2' && digits[3] >= '2' }
+
+/// The end of (415) 555-2671, 415-555-2671, or 415.555.2671 at "at", or NONE.
+priv fn match_american_phone(t: [u8], at: u64) -> u64 {
+    let digits: [u8; 10] = [0; 10]
+    let i = at
+    let bracket = t[i] == '('
+    if bracket { i += 1 }
+    if count_digits(t, i, 3) != 3 { return NONE }
+    for k in 0..3u64 { digits[k] = t[i + k] }
+    i += 3
+    let separator: u8 = '-'
+    if bracket {
+        if i >= t.len() || t[i] != ')' { return NONE }
+        i += 1
+        if i < t.len() && (t[i] == ' ' || t[i] == '-') { i += 1 }
+    } else {
+        if i >= t.len() || (t[i] != '-' && t[i] != '.') { return NONE }
+        separator = t[i]
+        i += 1
+    }
+    if count_digits(t, i, 3) != 3 { return NONE }
+    for k in 0..3u64 { digits[3 + k] = t[i + k] }
+    i += 3
+    if i >= t.len() || !(t[i] == separator || (bracket && (t[i] == ' ' || t[i] == '.'))) { return NONE }
+    i += 1
+    if count_digits(t, i, 5) != 4 || !is_american(digits) || !ends_number(t, i + 4) { return NONE }
+    i + 4
+}
+
+/// The end of an international number at the "+" in "at", or NONE.
+priv fn match_international_phone(t: [u8], at: u64) -> u64 {
+    let digits: [u8; 16] = [0; 16]
+    let count: u64 = 0
+    let separators: u64 = 0
+    let i = at + 1
+    let end = i
+    while i < t.len() {
+        if is_digit(t[i]) {
+            if count == 15 { return NONE }
+            digits[count] = t[i]
+            count += 1
+            i += 1
+            end = i
+        } else if i > end || i == at + 1 || !(t[i] == ' ' || t[i] == '-' || t[i] == '.' || t[i] == '(' || t[i] == ')') {
+            if !(t[i] == '(' || t[i] == ' ') || i > end + 1 || count == 0 { break }
+            i += 1
+        } else {
+            separators += 1
+            i += 1
+        }
+    }
+    if digits[0] == '0' || !ends_number(t, end) { return NONE }
+    if digits[0] == '1' { return if count == 11 && is_american(digits[1..11]) { end } else { NONE } }
+    let starts_line = at == 0 || t[at - 1] == '\n'
+    let least: u64 = if separators > 0 { 8 } else { 10 }
+    if count < least || (starts_line && separators == 0) { NONE } else { end }
+}
+
+/// Hides US and international phone numbers. A bare run of digits is never a phone number.
+pub fn hide_phones(t: [u8], mut s: Sink) {
+    let at: u64 = 0
+    while at + 9 < t.len() {
+        let next = at + 1
+        let c = t[at]
+        if (c == '+' || c == '(' || is_digit(c)) && starts_number(t, at) {
+            let from = at
+            let end = if c == '+' {
+                match_international_phone(t, at)
+            } else if c == '1' && (t[at + 1] == '-' || t[at + 1] == ' ' || t[at + 1] == '.') {
+                match_american_phone(t, at + 2)
+            } else {
+                match_american_phone(t, at)
+            }
+            if end != NONE {
+                s.hide(t, from, end, "PHONE")
+                next = end
+            }
+        }
+        at = next
+    }
+}
+
+/// Whether the digits are a card number of a known network, by prefix, length, and Luhn check.
+priv fn is_card(digits: [u8]) -> bool {
+    let n = digits.len()
+    let two = read_digits(digits, 0, 2)
+    let four = read_digits(digits, 0, 4)
+    let known = (digits[0] == '4' && (n == 13 || n == 16 || n == 19))
+        || (((two >= 51 && two <= 55) || (four >= 2221 && four <= 2720)) && n == 16)
+        || ((two == 34 || two == 37) && n == 15)
+        || ((four == 6011 || two == 65 || (four >= 6440 && four <= 6499)) && n >= 16)
+        || (((four >= 3000 && four <= 3059) || two == 36 || two == 38) && n == 14)
+        || (four >= 3528 && four <= 3589 && n >= 16)
+        || (two == 62 && n >= 16)
+    if !known { return false }
+    let sum: u64 = 0
+    for i in 0..n {
+        let d = (digits[n - 1 - i] - '0').to_u64()
+        if i % 2 == 1 {
+            d *= 2
+            if d > 9 { d -= 9 }
+        }
+        sum += d
+    }
+    sum % 10 == 0
+}
+
+/// Whether digits in groups are written as cards are: 4-4-4-4, 4-6-5, or 4-6-4.
+priv fn is_card_grouping(groups: [u64], count: u64, n: u64) -> bool {
+    if count == 1 { return true }
+    if groups[0] != 4 { return false }
+    if n < 16 { return count == 3 && groups[1] == 6 }
+    for i in 1..count - 1 {
+        if groups[i] != 4 { return false }
+    }
+    groups[count - 1] <= 4
+}
+
+/// Hides payment card numbers, with or without spaces or hyphens between groups.
+pub fn hide_cards(t: [u8], mut s: Sink) {
+    let at: u64 = 0
+    while at + 13 <= t.len() {
+        let next = at + 1
+        if t[at] >= '2' && t[at] <= '6' && starts_number(t, at) {
+            let digits: [u8; 19] = [0; 19]
+            let groups: [u64; 8] = [0; 8]
+            let group: u64 = 0
+            let n: u64 = 0
+            let i = at
+            let separator: u8 = 0
+            while i < t.len() && n < 19 {
+                if is_digit(t[i]) {
+                    digits[n] = t[i]
+                    n += 1
+                    groups[group] += 1
+                } else {
+                    if !(t[i] == ' ' || t[i] == '-') || (separator != 0 && t[i] != separator) || group == 7 { break }
+                    if i + 1 >= t.len() || !is_digit(t[i + 1]) { break }
+                    separator = t[i]
+                    group += 1
+                }
+                i += 1
+            }
+            if n >= 13 && ends_number(t, i) && is_card_grouping(groups, group + 1, n) && is_card(digits[..n]) {
+                s.hide(t, at, i, "CREDIT_CARD")
+                next = i
+            }
+        }
+        at = next
+    }
+}
+
+/// The end of the IPv4 address at "at", or NONE. "parts" receives its four numbers.
+priv fn match_ipv4(t: [u8], at: u64, mut parts: [u64; 4]) -> u64 {
+    let i = at
+    for k in 0..4u64 {
+        let n = count_digits(t, i, 4)
+        if n == 0 || n > 3 || (n > 1 && t[i] == '0') { return NONE }
+        parts[k] = read_digits(t, i, n)
+        if parts[k] > 255 { return NONE }
+        i += n
+        if k < 3 {
+            if i >= t.len() || t[i] != '.' { return NONE }
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn is_private_ipv4(p: [u64; 4]) -> bool {
+    p[0] == 0 || p[0] == 10 || p[0] == 127 || p[0] >= 224 || (p[0] == 100 && p[1] >= 64 && p[1] < 128) || (p[0] == 169 && p[1] == 254)
+        || (p[0] == 172 && p[1] >= 16 && p[1] < 32) || (p[0] == 192 && p[1] == 168)
+}
+
+/// Whether "a" is an IPv6 address: eight groups of hex digits, or fewer with one "::".
+priv fn is_ipv6(a: [u8]) -> bool {
+    let groups: u64 = 0
+    let digit = false
+    let gap = false
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] == ':' {
+            if i + 1 < a.len() && a[i + 1] == ':' {
+                if gap { return false }
+                gap = true
+                i += 2
+            } else {
+                if i == 0 || i + 1 == a.len() { return false }
+                i += 1
+            }
+        } else {
+            let from = i
+            while i < a.len() && a[i] != ':' {
+                if is_digit(a[i]) { digit = true }
+                i += 1
+            }
+            if i - from > 4 { return false }
+            groups += 1
+        }
+    }
+    if gap { groups >= 3 && groups < 8 && digit } else { groups == 8 }
+}
+
+priv fn is_private_ipv6(a: [u8]) -> bool {
+    has_at_any_case(a, 0, "fc") || has_at_any_case(a, 0, "fd") || has_at_any_case(a, 0, "fe8") || has_at_any_case(a, 0, "fe9")
+        || has_at_any_case(a, 0, "fea") || has_at_any_case(a, 0, "feb")
+}
+
+/// Whether t[at..at + 10] is a date such as 1992-04-17 or 04/17/1992, in the lifetime of a person.
+priv fn is_birth_date(t: [u8], at: u64) -> bool {
+    let v = t[at..at + 10]
+    let year_first = v[4] == '-'
+    let sign: u8 = if year_first { '-' } else { v[2] }
+    let gaps: [u64; 2] = if year_first { [4, 7] } else { [2, 5] }
+    if sign != '-' && sign != '/' { return false }
+    for i in 0..10u64 {
+        if if i == gaps[0] || i == gaps[1] { v[i] != sign } else { !is_digit(v[i]) } { return false }
+    }
+    let year = read_digits(v, if year_first { 0 } else { 6 }, 4)
+    let a = read_digits(v, if year_first { 5 } else { 0 }, 2)
+    let b = read_digits(v, if year_first { 8 } else { 3 }, 2)
+    year >= 1900 && year < 2100 && a > 0 && b > 0 && a <= 31 && b <= 31 && (a <= 12 || b <= 12)
+}
+
+/// Hides the date right after a label such as "dob:" or "date_of_birth =", with any space between them.
+pub fn hide_birth_dates(t: [u8], mut s: Sink) {
+    let at: u64 = 3
+    while at + 10 <= t.len() {
+        let next = at + 1
+        if is_digit(t[at]) && starts_number(t, at) && ends_number(t, at + 10) && is_birth_date(t, at) {
+            let end = at
+            while end > 0 && at - end < LABEL_REACH && !is_name(t[end - 1]) && t[end - 1] != '\n' { end -= 1 }
+            let from = end
+            while from > 0 && end - from < LABEL_REACH && is_name(t[from - 1]) { from -= 1 }
+            if from < end && ends_with_word(t[from..end], BIRTH_LABELS) { s.hide(t, at, at + 10, "PII") }
+            next = at + 10
+        }
+        at = next
+    }
+}
+
+/// Whether every number has one digit, as in 8.2.4.9. Those are nearly always version or section numbers.
+priv fn is_like_version(p: [u64; 4]) -> bool { p[0] < 10 && p[1] < 10 && p[2] < 10 && p[3] < 10 }
+
+/// Hides IP addresses. Private addresses and version-like numbers stay unless "with_private" is set.
+pub fn hide_ips(t: [u8], with_private: bool, mut s: Sink) {
+    let at: u64 = 0
+    while at + 6 < t.len() {
+        let next = at + 1
+        let c = t[at]
+        let before: u8 = if at > 0 { t[at - 1] } else { ' ' }
+        if is_digit(c) && !is_word(before) && before != '.' && before != '-' {
+            let parts: [u64; 4] = [0; 4]
+            let end = match_ipv4(t, at, mut parts)
+            if end != NONE {
+                let closed = end >= t.len() || !(is_word(t[end]) || t[end] == '-' || (t[end] == '.' && end + 1 < t.len() && is_digit(t[end + 1])))
+                if closed && (with_private || !(is_private_ipv4(parts) || is_like_version(parts))) { s.hide(t, at, end, "IP_ADDRESS") }
+                next = end
+            }
+        }
+        if next == at + 1 && (is_hex(c) || c == ':') && !is_word(before) && before != ':' && before != '.' {
+            let end = at
+            let colons: u64 = 0
+            while end < t.len() && (is_hex(t[end]) || t[end] == ':') {
+                if t[end] == ':' { colons += 1 }
+                end += 1
+            }
+            if colons >= 2 && end - at <= 39 && !(end < t.len() && is_word(t[end])) && is_ipv6(t[at..end]) {
+                if with_private || !is_private_ipv6(t[at..end]) { s.hide(t, at, end, "IP_ADDRESS") }
+            }
+            next = std.num.max(end, next)
+        }
+        at = next
+    }
+}

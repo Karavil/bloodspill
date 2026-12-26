@@ -1,0 +1,5 @@
+*.generated.ts linguist-generated=true -diff
+*.generated.blood linguist-generated=true -diff
+*.bsml binary
+*.bin binary
+*.png binary

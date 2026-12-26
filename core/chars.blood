@@ -1,0 +1,145 @@
+namespace bloodspill
+
+/// "No position" in functions that return an index.
+pub const NONE: u64 = 18446744073709551615
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+pub fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+@inline
+pub fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+@inline
+pub fn is_letter(c: u8) -> bool { is_lower(c | 32) }
+
+@inline
+pub fn is_alnum(c: u8) -> bool { is_letter(c) || is_digit(c) }
+
+@inline
+pub fn is_word(c: u8) -> bool { is_alnum(c) || c == '_' }
+
+@inline
+pub fn is_name(c: u8) -> bool { is_word(c) || c == '-' }
+
+@inline
+pub fn is_base64(c: u8) -> bool { is_alnum(c) || c == '+' || c == '/' }
+
+@inline
+pub fn is_hex(c: u8) -> bool { is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+
+@inline
+pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+@inline
+pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+@inline
+pub fn is_quote(c: u8) -> bool { c == '"' || c == '\'' || c == '`' }
+
+@inline
+pub fn to_lower(c: u8) -> u8 { if is_upper(c) { c + 32 } else { c } }
+
+@inline
+pub fn to_upper(c: u8) -> u8 { if is_lower(c) { c - 32 } else { c } }
+
+/// Whether `literal` is at `at`.
+pub fn has_at(t: [u8], at: u64, literal: str) -> bool {
+    let n = literal.len()
+    if at > t.len() || t.len() - at < n { return false }
+    let b: [u8] = literal
+    for i in 0..n {
+        if t[at + i] != b[i] { return false }
+    }
+    true
+}
+
+/// Whether `literal`, written in lower case, is at `at` in any case.
+pub fn has_at_any_case(t: [u8], at: u64, literal: str) -> bool {
+    let n = literal.len()
+    if at > t.len() || t.len() - at < n { return false }
+    let b: [u8] = literal
+    for i in 0..n {
+        if to_lower(t[at + i]) != b[i] { return false }
+    }
+    true
+}
+
+pub fn equals_any_case(t: [u8], literal: str) -> bool {
+    t.len() == literal.len() && has_at_any_case(t, 0, literal)
+}
+
+pub fn ends_with_any_case(t: [u8], literal: str) -> bool {
+    t.len() >= literal.len() && has_at_any_case(t, t.len() - literal.len(), literal)
+}
+
+/// The first index of `literal` at or after `from`, or NONE.
+pub fn find(t: [u8], from: u64, literal: str) -> u64 {
+    if from >= t.len() { return NONE }
+    let at = std.bytes.find(t, from, t.len(), literal)
+    if at >= t.len() { NONE } else { at }
+}
+
+pub fn contains(t: [u8], literal: str) -> bool { find(t, 0, literal) != NONE }
+
+/// Whether any of the space-separated `words` equals `t` in any case.
+pub fn is_one_of_any_case(t: [u8], words: str) -> bool {
+    match_word_any_case(t, 0, words, true) != NONE
+}
+
+/// The end of the first of the space-separated lower-case `words` found at `at`, or NONE.
+/// With `whole`, the word must also end the text.
+pub fn match_word_any_case(t: [u8], at: u64, words: str, whole: bool) -> u64 {
+    let w: [u8] = words
+    let i: u64 = 0
+    while i < w.len() {
+        let from = i
+        let same = true
+        while i < w.len() && w[i] != ' ' {
+            let k = at + (i - from)
+            if same && (k >= t.len() || to_lower(t[k]) != w[i]) { same = false }
+            i += 1
+        }
+        let end = at + (i - from)
+        if same && (!whole || end == t.len()) { return end }
+        i += 1
+    }
+    NONE
+}
+
+/// Whether `t` ends with one of the space-separated `words`; `fold` ignores case.
+pub fn ends_with_one_of(t: [u8], words: str, fold: bool) -> bool {
+    let w: [u8] = words
+    let i: u64 = 0
+    while i < w.len() {
+        let from = i
+        while i < w.len() && w[i] != ' ' { i += 1 }
+        let size = i - from
+        if size <= t.len() {
+            let at = t.len() - size
+            let same = true
+            for k in 0..size {
+                let c = t[at + k]
+                if (if fold { to_lower(c) } else { c }) != w[from + k] {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The end of the first of the lower-case "words" found at "at" in any case, or NONE.
+pub fn match_first_any_case(t: [u8], at: u64, words: [str]) -> u64 {
+    if at >= t.len() { return NONE }
+    let first = to_lower(t[at])
+    for i in 0..words.len() {
+        if words[i].byte(0) == first && has_at_any_case(t, at, words[i]) { return at + words[i].len() }
+    }
+    NONE
+}

@@ -1,0 +1,171 @@
+namespace bloodspill
+
+pub struct Redactor {
+    categories: u32
+    private_ips: bool
+    known: KnownSecrets
+    custom_values: KnownSecrets
+    custom_patterns: Vec<CustomPattern>
+    tokens: TokenScanner
+    names: Prefilter
+    gate: Option<Gate>
+    neural: Option<Neural>
+    sink: Sink
+    text: std.bytes.Bytes
+    scratch: std.bytes.Bytes
+}
+
+pub fn Redactor.new(move settings: Settings, move known: KnownSecrets) -> Redactor {
+    let Settings { categories, allow, rules, private_ips, .. } = move settings
+    let values = KnownSecrets.new()
+    let patterns: Vec<CustomPattern> = []
+    for rule in move rules {
+        let CustomRule { label, pattern, values: exact } = move rule
+        for value in exact { values.push(label, value) }
+        match move pattern {
+            .Some(p) => patterns.push(CustomPattern.new(label, move p)),
+            .None => {},
+        }
+    }
+    values.index()
+    Redactor {
+        categories: categories
+        private_ips: private_ips
+        known: move known
+        custom_values: move values
+        custom_patterns: move patterns
+        tokens: TokenScanner.new()
+        names: build_name_starts()
+        gate: .None
+        neural: .None
+        sink: Sink.new(move allow)
+        text: std.bytes.Bytes.new()
+        scratch: std.bytes.Bytes.new()
+    }
+}
+
+/// Moves the sink's text into "text" if the last rule changed something.
+pub fn Redactor.settle(mut r: Redactor) {
+    if !r.sink.changed { return }
+    r.sink.out.push_bytes(r.text.view_range(r.sink.copied, r.text.len()))
+    std.mem.swap(mut r.text, mut r.sink.out)
+    r.sink.out.clear()
+    r.sink.copied = 0
+    r.sink.changed = false
+}
+
+pub fn Redactor.has(r: Redactor, category: u32) -> bool { r.categories & category != 0 }
+
+/// Redacts "input" into r.text. Rules run in order, and each sees the text that the one before it left.
+pub fn Redactor.redact(mut r: Redactor, input: [u8]) {
+    r.text.clear()
+    r.text.push_bytes(input)
+    if r.has(CUSTOM) { r.hide_custom() }
+    if r.has(ALL_SECRETS) {
+        let text = std.bytes.Bytes.new()
+        std.mem.swap(mut r.text, mut text)
+        let clean = r.is_clean(text)
+        std.mem.swap(mut r.text, mut text)
+        if !clean { r.hide_secrets() }
+    }
+    if r.has(ALL_PII) { r.hide_personal() }
+    if r.neural is .Some(_) { r.hide_neural() }
+    if r.has(PII_OTHER) {
+        hide_birth_dates(r.text, mut r.sink)
+        r.settle()
+    }
+}
+
+priv fn Redactor.hide_custom(mut r: Redactor) {
+    r.custom_values.hide(r.text, mut r.sink)
+    r.settle()
+    for i in 0..r.custom_patterns.len() {
+        r.custom_patterns[i].hide(r.text, mut r.sink)
+        r.settle()
+    }
+}
+
+priv fn Redactor.hide_secrets(mut r: Redactor) {
+    if r.has(SECRETS_ENV | SECRETS_KEYS) {
+        r.known.hide_wrapped(r.text, mut r.sink, mut r.scratch)
+        r.settle()
+    }
+    if r.has(SECRETS_ENV) {
+        r.known.hide(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(SECRETS_KEYS) {
+        hide_inline_keys(r.text, mut r.sink)
+        r.settle()
+        hide_encoded_keys(r.text, mut r.sink, mut r.scratch)
+        r.settle()
+    }
+    if r.has(SECRETS_URLS) && contains(r.text, "://") {
+        hide_url_passwords(r.text, mut r.sink)
+        r.settle()
+        hide_url_tokens(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(SECRETS_TOKENS) {
+        let rule = r.tokens.find_rule(r.text, 0)
+        while rule != NONE {
+            r.tokens.hide_rule(rule, r.text, mut r.sink)
+            r.settle()
+            rule = r.tokens.find_rule(r.text, rule + 1)
+        }
+        hide_aws_secrets(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(SECRETS_HEADERS) {
+        hide_auth_schemes(r.text, mut r.sink, mut r.scratch)
+        r.settle()
+        hide_cookies(r.text, mut r.sink)
+        r.settle()
+        hide_signatures(r.text, mut r.sink)
+        r.settle()
+        hide_webhook_paths(r.text, mut r.sink)
+        r.settle()
+        hide_netrc_passwords(r.text, mut r.sink)
+        r.settle()
+        hide_curl_passwords(r.text, mut r.sink)
+        r.settle()
+        hide_attached_passwords(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(SECRETS_ASSIGNMENTS) {
+        hide_assignments(r.text, r.names, mut r.sink, mut r.scratch)
+        r.settle()
+    }
+}
+
+priv fn Redactor.hide_neural(mut r: Redactor) {
+    let neural: Option<Neural> = .None
+    std.mem.swap(mut r.neural, mut neural)
+    let .Some(n) = move neural else { return }
+    n.hide(r.text, r.categories, mut r.sink)
+    r.neural = .Some(move n)
+    r.settle()
+}
+
+priv fn Redactor.hide_personal(mut r: Redactor) {
+    if r.has(PII_EMAIL) {
+        hide_emails(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(PII_CREDIT_CARD) {
+        hide_cards(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(PII_SSN) {
+        hide_ssns(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(PII_PHONE) {
+        hide_phones(r.text, mut r.sink)
+        r.settle()
+    }
+    if r.has(PII_IP) {
+        hide_ips(r.text, r.private_ips, mut r.sink)
+        r.settle()
+    }
+}

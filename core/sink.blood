@@ -1,0 +1,51 @@
+namespace bloodspill
+
+pub struct Tally { label: std.bytes.Bytes, count: u64 }
+
+/// Collects a copy of the text with some ranges replaced by [REDACTED:LABEL].
+pub struct Sink {
+    out: std.bytes.Bytes
+    copied: u64
+    changed: bool
+    counts: bool
+    tallies: Vec<Tally>
+    allow: Allow
+}
+
+pub fn Sink.new(move allow: Allow) -> Sink {
+    Sink { out: std.bytes.Bytes.new(), copied: 0, changed: false, counts: true, tallies: [], allow: move allow }
+}
+
+priv fn is_allowed(allow: Allow, value: [u8]) -> bool {
+    for v in allow.values {
+        if std.bytes.eq(v, value) { return true }
+    }
+    for p in allow.patterns {
+        if matches_whole(p, value) { return true }
+    }
+    false
+}
+
+/// Replaces t[from..to], unless the user allows that value. Calls must move forward in the text.
+pub fn Sink.hide(mut s: Sink, t: [u8], from: u64, to: u64, label: [u8]) {
+    if is_allowed(s.allow, t[from..to]) { return }
+    s.out.push_bytes(t[s.copied..from])
+    s.out.push_str("[REDACTED:")
+    s.out.push_bytes(label)
+    s.out.push_byte(']')
+    s.copied = to
+    s.changed = true
+    if s.counts { s.tally(label) }
+}
+
+pub fn Sink.tally(mut s: Sink, label: [u8]) {
+    for i in 0..s.tallies.len() {
+        if std.bytes.eq(s.tallies[i].label, label) {
+            s.tallies[i].count += 1
+            return
+        }
+    }
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(label)
+    s.tallies.push(Tally { label: move name, count: 1 })
+}

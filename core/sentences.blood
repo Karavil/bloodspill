@@ -1,0 +1,76 @@
+namespace bloodspill
+
+const PASSWORD_WORDS: [str; 5] = ["password", "passphrase", "passcode", "passwd", "pwd"]
+const LOGIN_WORDS: [str; 5] = ["logins", "login", "credentials", "credential", "creds"]
+const MOST_USER: u64 = 64
+
+/// Words that describe a password, as in "the password is required-for-login".
+const PLAIN_WORDS: str = "and for from into never not only required the via with"
+
+/// Whether the text is three or more plain words with "-" between them, such as "correct-horse-battery".
+priv fn is_passphrase(v: [u8]) -> bool {
+    let words: u64 = 0
+    let from: u64 = 0
+    for i in 0..=v.len() {
+        if i == v.len() || v[i] == '-' {
+            if i - from < 3 || i - from > 12 || is_one_of_any_case(v[from..i], PLAIN_WORDS) { return false }
+            words += 1
+            from = i + 1
+        } else if !is_letter(v[i]) {
+            return false
+        }
+    }
+    words >= 3
+}
+
+/// The passphrase in "the password is correct-horse-battery" when "at" is just after "password".
+/// One with a digit is a value for the network.
+priv fn find_told_passphrase(t: [u8], at: u64) -> Option<Value> {
+    let verb = skip_blank(t, at)
+    let end = match_first_any_case(t, verb, ["is", "was"])
+    if verb == at || end == NONE { return .None }
+    let gap = if end < t.len() && t[end] == ':' { end + 1 } else { end }
+    let open = skip_blank(t, gap)
+    if open == gap { return .None }
+    let from = if open < t.len() && is_quote(t[open]) { open + 1 } else { open }
+    let to = from
+    while to < t.len() && (is_letter(t[to]) || t[to] == '-') { to += 1 }
+    if to < t.len() {
+        let c = t[to]
+        if is_word(c) || c == '/' || c == '(' || c == '=' { return .None }
+        if (c == '.' || c == ':') && to + 1 < t.len() && is_word(t[to + 1]) { return .None }
+    }
+    if is_passphrase(t[from..to]) && !is_placeholder(t[from..to]) { .Some(Value { from: from, to: to, quoted: from > open }) } else { .None }
+}
+
+/// The password in "login: admin / Copper-Lantern-42" when "at" is just after "login".
+priv fn find_paired_password(t: [u8], at: u64) -> Option<Value> {
+    let i = at
+    while i < t.len() && (is_quote(t[i]) || t[i] == '*') { i += 1 }
+    if i >= t.len() || (t[i] != ':' && t[i] != '=') { return .None }
+    i += 1
+    while i < t.len() && (is_blank(t[i]) || is_quote(t[i]) || t[i] == '*') { i += 1 }
+    let user = i
+    while i < t.len() && i - user <= MOST_USER && !is_space(t[i]) && !is_quote(t[i]) && t[i] != '/' { i += 1 }
+    let slash = skip_blank(t, i)
+    if i == user || slash >= t.len() || t[slash] != '/' { return .None }
+    let from = skip_blank(t, slash + 1)
+    if (from == slash + 1) != (slash == i) { return .None }
+    let to = find_value_end(t, from)
+    while to > from && (t[to - 1] == '.' || t[to - 1] == '*') { to -= 1 }
+    if is_chosen_value(t[from..to], false, false) { .Some(Value { from: from, to: to, quoted: false }) } else { .None }
+}
+
+/// The password that a sentence or a note gives at "at", without a sign that assigns it.
+@inline(never)
+pub fn find_told_password(t: [u8], at: u64) -> Option<Value> {
+    if at > 0 && is_letter(t[at - 1]) { return .None }
+    let login = match_first_any_case(t, at, LOGIN_WORDS)
+    if login != NONE { return find_paired_password(t, login) }
+    let word = match_first_any_case(t, at, PASSWORD_WORDS)
+    if word == NONE { return .None }
+    let before = at
+    while before > 0 && is_blank(t[before - 1]) { before -= 1 }
+    if before > 0 && t[before - 1] == '/' { return find_paired_password(t, word) }
+    find_told_passphrase(t, word)
+}

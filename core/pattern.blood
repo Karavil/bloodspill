@@ -1,0 +1,314 @@
+namespace bloodspill
+
+/// A set of byte values.
+@derive(Copy)
+pub struct Class { bits: [u64; 4] }
+
+pub fn Class.empty() -> Class { Class { bits: [0; 4] } }
+
+@inline
+pub fn Class.has(c: Class, b: u8) -> bool { (c.bits[b >> 6] >> (b & 63)) & 1 == 1 }
+
+pub fn Class.add(mut c: Class, b: u8) { c.bits[b >> 6] |= 1u64 << (b & 63).to_u64() }
+
+pub fn Class.add_range(mut c: Class, from: u8, to: u8) {
+    for b in from.to_u64()..=to.to_u64() { c.add(b.to_u8()) }
+}
+
+pub fn Class.add_all(mut c: Class, other: Class) {
+    for i in 0..4u64 { c.bits[i] |= other.bits[i] }
+}
+
+pub fn Class.invert(mut c: Class) {
+    for i in 0..4u64 { c.bits[i] = ~c.bits[i] }
+}
+
+/// Adds the other case of every letter in the set.
+pub fn Class.fold(mut c: Class) {
+    for i in 0..26u64 {
+        let low = 'a' + i.to_u8()
+        if c.has(low) || c.has(low - 32) {
+            c.add(low)
+            c.add(low - 32)
+        }
+    }
+}
+
+/// One step of a compiled pattern. Each step but Jump and Done goes on to the next one.
+@derive(Copy)
+pub enum Step {
+    Take { class: Class, least: u64, most: u64 }
+    Split { other: u64 }
+    Jump { to: u64 }
+    Not { class: Class }
+    Edge
+    Done
+}
+
+/// A pattern in a subset of JavaScript's regular expressions: literals, "." , classes, \d \w \s \b,
+/// (?:groups), "|", (?!one class), and the greedy counts ? * + {n} {n,} {n,m}. (?i) at the start
+/// ignores case. Text is matched as bytes.
+pub struct Pattern { steps: Vec<Step>, folds: bool }
+
+@derive(Show)
+pub struct BadPattern { at: u64, reason: str }
+
+const MAX_STEPS: u64 = 4096
+const MAX_COUNT: u64 = 1000
+
+@derive(Copy)
+priv struct Count { least: u64, most: u64, end: u64 }
+
+pub fn Pattern.compile(source: [u8]) -> Pattern fails { BadPattern } {
+    let folds = has_at(source, 0, "(?i)")
+    let p = Pattern { steps: [], folds: folds }
+    let from: u64 = if folds { 4 } else { 0 }
+    if from == source.len() { fail BadPattern { at: 0, reason: "the pattern is empty" } }
+    compile_choice(mut p, source, from, source.len())?
+    p.steps.push(.Done)
+    let fuel: u64 = 1000
+    if match_at(p, "", 0, mut fuel) != NONE { fail BadPattern { at: 0, reason: "the pattern matches empty text" } }
+    p
+}
+
+priv fn push_step(mut p: Pattern, s: Step, at: u64) -> u64 fails { BadPattern } {
+    if p.steps.len() >= MAX_STEPS { fail BadPattern { at: at, reason: "the pattern is too large" } }
+    p.steps.push(s)
+    p.steps.len() - 1
+}
+
+/// The end of the class, escape, or group that opens at "at".
+priv fn skip_atom(s: [u8], at: u64, to: u64) -> u64 fails { BadPattern } {
+    let c = s[at]
+    if c == '\\' {
+        if at + 1 >= to { fail BadPattern { at: at, reason: "a backslash ends the pattern" } }
+        return at + 2
+    }
+    if c == '[' {
+        let i = at + 1
+        if i < to && s[i] == '^' { i += 1 }
+        while i < to && s[i] != ']' { i += if s[i] == '\\' { 2 } else { 1 } }
+        if i >= to { fail BadPattern { at: at, reason: "a [ has no closing ]" } }
+        return i + 1
+    }
+    if c == '(' {
+        let i = at + 1
+        while i < to && s[i] != ')' { i = skip_atom(s, i, to)? }
+        if i >= to { fail BadPattern { at: at, reason: "a ( has no closing )" } }
+        return i + 1
+    }
+    at + 1
+}
+
+priv fn compile_choice(mut p: Pattern, s: [u8], from: u64, to: u64) fails { BadPattern } {
+    let bar = from
+    while bar < to && s[bar] != '|' { bar = skip_atom(s, bar, to)? }
+    if bar >= to {
+        compile_sequence(mut p, s, from, to)?
+        return
+    }
+    let split = push_step(mut p, .Split(0), from)?
+    compile_sequence(mut p, s, from, bar)?
+    let jump = push_step(mut p, .Jump(0), bar)?
+    p.steps[split] = .Split(jump + 1)
+    compile_choice(mut p, s, bar + 1, to)?
+    p.steps[jump] = .Jump(p.steps.len())
+}
+
+priv fn compile_sequence(mut p: Pattern, s: [u8], from: u64, to: u64) fails { BadPattern } {
+    let at = from
+    while at < to {
+        let c = s[at]
+        if c == '^' || c == '$' { fail BadPattern { at: at, reason: "^ and $$ are not supported" } }
+        if c == '*' || c == '+' || c == '?' || c == '{' || c == ')' {
+            fail BadPattern { at: at, reason: "this character needs a backslash" }
+        }
+        let end = skip_atom(s, at, to)?
+        if has_at(s, at, "\\b") {
+            push_step(mut p, .Edge, at)?
+            at = end
+        } else if has_at(s, at, "(?!") {
+            let inner = at + 3
+            if inner >= end - 1 || s[inner] == '(' || skip_atom(s, inner, end - 1)? != end - 1 {
+                fail BadPattern { at: at, reason: "(?!...) can hold one character or class" }
+            }
+            push_step(mut p, .Not(read_class(s, inner, end - 1, p.folds)?), at)?
+            at = end
+        } else {
+            let count = read_count(s, end, to)?
+            if c == '(' {
+                if !has_at(s, at, "(?:") { fail BadPattern { at: at, reason: "write a group as (?:...)" } }
+                compile_group(mut p, s, at + 3, end - 1, count)?
+            } else {
+                let class = read_class(s, at, end, p.folds)?
+                push_step(mut p, .Take { class: class, least: count.least, most: count.most }, at)?
+            }
+            at = count.end
+        }
+    }
+}
+
+priv fn compile_group(mut p: Pattern, s: [u8], from: u64, to: u64, count: Count) fails { BadPattern } {
+    for _ in 0..count.least { compile_choice(mut p, s, from, to)? }
+    if count.most == NONE {
+        let split = push_step(mut p, .Split(0), from)?
+        compile_choice(mut p, s, from, to)?
+        push_step(mut p, .Jump(split), to)?
+        p.steps[split] = .Split(p.steps.len())
+        return
+    }
+    let splits: Vec<u64> = []
+    for _ in count.least..count.most {
+        splits.push(push_step(mut p, .Split(0), from)?)
+        compile_choice(mut p, s, from, to)?
+    }
+    for split in splits { p.steps[split] = .Split(p.steps.len()) }
+}
+
+priv fn read_number(s: [u8], mut at: u64) -> Option<u64> {
+    let from = at
+    let n: u64 = 0
+    while at < s.len() && is_digit(s[at]) && at - from < 5 {
+        n = n * 10 + (s[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(n) }
+}
+
+priv fn read_count(s: [u8], at: u64, to: u64) -> Count fails { BadPattern } {
+    let one = Count { least: 1, most: 1, end: at }
+    if at >= to { return one }
+    let c = s[at]
+    let count = if c == '?' {
+        Count { least: 0, most: 1, end: at + 1 }
+    } else if c == '*' {
+        Count { least: 0, most: NONE, end: at + 1 }
+    } else if c == '+' {
+        Count { least: 1, most: NONE, end: at + 1 }
+    } else if c == '{' {
+        let i = at + 1
+        let .Some(least) = read_number(s, mut i) else {
+            fail BadPattern { at: at, reason: "write a count as {n}, {n,}, or {n,m}" }
+        }
+        let most = least
+        if i < to && s[i] == ',' {
+            i += 1
+            most = read_number(s, mut i) ?? NONE
+        }
+        if i >= to || s[i] != '}' || most < least || least > MAX_COUNT || (most != NONE && most > MAX_COUNT) {
+            fail BadPattern { at: at, reason: "write a count as {n}, {n,}, or {n,m}, up to 1000" }
+        }
+        Count { least: least, most: most, end: i + 1 }
+    } else {
+        one
+    }
+    if count.end > at && count.end < to && (s[count.end] == '?' || s[count.end] == '+' || s[count.end] == '*' || s[count.end] == '{') {
+        fail BadPattern { at: count.end, reason: "a count cannot follow a count" }
+    }
+    count
+}
+
+priv fn read_escape(s: [u8], at: u64) -> Class fails { BadPattern } {
+    let class = Class.empty()
+    let c = s[at + 1]
+    let kind = to_lower(c)
+    if kind == 'd' || kind == 'w' || kind == 's' {
+        for b in 0..256u64 {
+            let x = b.to_u8()
+            if (kind == 'd' && is_digit(x)) || (kind == 'w' && is_word(x)) || (kind == 's' && is_space(x)) { class.add(x) }
+        }
+        if c != kind { class.invert() }
+    } else if c == 'n' {
+        class.add('\n')
+    } else if c == 'r' {
+        class.add('\r')
+    } else if c == 't' {
+        class.add('\t')
+    } else if is_alnum(c) {
+        fail BadPattern { at: at, reason: "this escape is not supported" }
+    } else {
+        class.add(c)
+    }
+    class
+}
+
+/// The bytes that one character, escape, or [class] accepts.
+pub fn read_class(s: [u8], at: u64, end: u64, folds: bool) -> Class fails { BadPattern } {
+    let class = Class.empty()
+    let c = s[at]
+    if c == '\\' {
+        class = read_escape(s, at)?
+    } else if c == '.' {
+        class.add('\n')
+        class.invert()
+    } else if c == '[' {
+        let inverted = s[at + 1] == '^'
+        let i = if inverted { at + 2 } else { at + 1 }
+        while i < end - 1 {
+            if s[i] == '\\' {
+                class.add_all(read_escape(s, i)?)
+                i += 2
+            } else if i + 2 < end - 1 && s[i + 1] == '-' && s[i + 2] != '\\' {
+                if s[i + 2] < s[i] { fail BadPattern { at: i, reason: "this range runs backwards" } }
+                class.add_range(s[i], s[i + 2])
+                i += 3
+            } else {
+                class.add(s[i])
+                i += 1
+            }
+        }
+        if folds { class.fold() }
+        if inverted { class.invert() }
+        return class
+    } else {
+        class.add(c)
+    }
+    if folds { class.fold() }
+    class
+}
+
+/// The end of the match that starts at "at", or NONE. "fuel" bounds the work in bytes looked at.
+pub fn match_at(p: Pattern, t: [u8], at: u64, mut fuel: u64) -> u64 { match_from(p, 0, t, at, mut fuel) }
+
+priv fn match_from(p: Pattern, from: u64, t: [u8], start: u64, mut fuel: u64) -> u64 {
+    let n = t.len()
+    let step = from
+    let at = start
+    loop {
+        if fuel == 0 { return NONE }
+        fuel -= 1
+        match p.steps[step] {
+            .Done => return at,
+            .Jump(to) => step = to,
+            .Split(other) => {
+                let end = match_from(p, step + 1, t, at, mut fuel)
+                if end != NONE { return end }
+                step = other
+            },
+            .Not(class) => {
+                if at < n && class.has(t[at]) { return NONE }
+                step += 1
+            },
+            .Edge => {
+                let before = at > 0 && is_word(t[at - 1])
+                let after = at < n && is_word(t[at])
+                if before == after { return NONE }
+                step += 1
+            },
+            .Take { class, least, most } => {
+                let taken: u64 = 0
+                while taken < most && at + taken < n && class.has(t[at + taken]) { taken += 1 }
+                if taken < least { return NONE }
+                fuel = if fuel > taken { fuel - taken } else { 0 }
+                step += 1
+                while taken > least {
+                    let end = match_from(p, step, t, at + taken, mut fuel)
+                    if end != NONE { return end }
+                    if fuel == 0 { return NONE }
+                    taken -= 1
+                }
+                at += taken
+            },
+        }
+    }
+}

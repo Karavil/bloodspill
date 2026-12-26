@@ -1,0 +1,33 @@
+namespace bloodspill
+
+/// Where Capy keeps the project variables and Git credentials of a machine.
+pub const CAPY_DIRECTORY: str = "/etc/capy"
+
+const MAX_CREDENTIAL_FILE: u64 = 1048576
+
+priv fn read_if_present(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    try { std.sys.Fs.read_regular_bounded(path, MAX_CREDENTIAL_FILE)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+}
+
+/// Collects the secret values this machine holds. "environment" has one NAME=value entry each.
+/// The project env file supplies names only: the values come from the environment.
+pub fn load_known_secrets(environment: Vec<std.bytes.Bytes>, directory: str) -> KnownSecrets needs { std.sys.Fs } {
+    let known = KnownSecrets.new()
+    for entry in environment {
+        let equals = std.bytes.find_byte(entry, 0, entry.len(), '=')
+        if equals < entry.len() && std.bytes.ends_with(entry.view_range(0, equals), "_TOKEN_FILE") {
+            let path = entry.to_str_range(equals + 1, entry.len()) ?? ""
+            if path != "" { known.add_token_file(entry.view_range(0, equals), read_if_present(path)) }
+        }
+    }
+    known.add_git_credentials(read_if_present("$directory/git-credentials"))
+    known.add_git_headers(read_if_present("$directory/git-dynamic.conf"))
+    known.add_gh_hosts(read_if_present("$directory/gh/hosts.yml"))
+    let project = read_if_present("$directory/project-env")
+    for entry in environment {
+        let equals = std.bytes.find_byte(entry, 0, entry.len(), '=')
+        if equals < entry.len() { known.add_variable(entry.view_range(0, equals), entry.view_range(equals + 1, entry.len()), project) }
+    }
+    known.index()
+    known
+}

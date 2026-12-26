@@ -1,0 +1,190 @@
+namespace bloodspill
+
+/// What a matched value must also satisfy.
+@derive(Copy, Eq)
+pub enum Accept { Any, Random, RandomPart, LongEnough, NotExample }
+
+/// "starts" is what the first three characters can be. "keep" is text before the token that stays.
+/// The token must start a word unless "anywhere" is set.
+pub struct TokenRule {
+    label: str
+    starts: str
+    pattern: str
+    keep: str = ""
+    accept: Accept = .Random
+    anywhere: bool = false
+}
+
+pub const TOKEN_RULES: [TokenRule; 56] = [
+    TokenRule { label: "AGE_SECRET_KEY", starts: "[Aa][Gg][Ee]", pattern: "(?i)AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{20,}", accept: .Any, anywhere: true },
+    TokenRule { label: "JWT", starts: "eyJ", pattern: "eyJ[\\w-]{8,}\\.[\\w-]*(?:\\.[\\w-]*){1,3}", accept: .LongEnough },
+    TokenRule { label: "GITHUB_TOKEN", starts: "gh[pousr]|git", pattern: "gh[pousr]_[\\w.-]{20,}|github_pat_\\w{20,}" },
+    TokenRule { label: "GITLAB_TOKEN", starts: "gl[pdrcsf]", pattern: "gl(?:pat|ptt|dt|rt|cbt|soat|ft)-[\\w.-]{20,}" },
+    TokenRule { label: "ANTHROPIC_KEY", starts: "sk-", pattern: "sk-ant-[\\w-]{20,}" },
+    TokenRule { label: "OPENROUTER_KEY", starts: "sk-", pattern: "sk-or-[\\w-]{20,}" },
+    TokenRule { label: "OPENAI_KEY", starts: "sk-", pattern: "sk-[\\w-]{20,}" },
+    TokenRule { label: "STRIPE_KEY", starts: "[sr]k_", pattern: "[sr]k_(?:live|test)_[A-Za-z0-9]{16,}" },
+    TokenRule { label: "WEBHOOK_SECRET", starts: "whs", pattern: "whsec_[A-Za-z0-9+/=_-]{16,}" },
+    TokenRule { label: "SLACK_TOKEN", starts: "xox|xap", pattern: "xox[a-z](?:\\.xox[a-z])?-[\\w-]{10,}|xapp-[\\w-]{20,}" },
+    TokenRule { label: "SLACK_WEBHOOK", starts: "hoo", keep: "hooks\\.slack\\.com/(?:services|workflows|triggers)/", pattern: "[\\w/-]{16,}", accept: .RandomPart, anywhere: true },
+    TokenRule { label: "DISCORD_WEBHOOK", starts: "dis", keep: "discord(?:app)?\\.com/api/webhooks/", pattern: "\\d+/[\\w-]{20,}", accept: .Any, anywhere: true },
+    TokenRule { label: "AWS_ACCESS_KEY_ID", starts: "A[KS]I", pattern: "(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])", accept: .NotExample },
+    TokenRule { label: "AWS_SESSION_TOKEN", starts: "IQo|F[wQ]o", pattern: "(?:IQoJb3JpZ2lu|F[wQ]oGZXIvYXdz)[A-Za-z0-9+/=]{40,}" },
+    TokenRule { label: "GOOGLE_API_KEY", starts: "AIz", pattern: "AIza[\\w-]{35}" },
+    TokenRule { label: "GOOGLE_OAUTH_TOKEN", starts: "ya2|GOC", pattern: "ya29\\.[\\w.-]{20,}|GOCSPX-[\\w-]{20,}" },
+    TokenRule { label: "PLANETSCALE_TOKEN", starts: "psc", pattern: "pscale_(?:tkn|pw|oauth|app_secret)_[\\w.-]{16,}" },
+    TokenRule { label: "RENDER_KEY", starts: "rnd", pattern: "rnd_[A-Za-z0-9]{16,}" },
+    TokenRule { label: "LINEAR_KEY", starts: "lin", pattern: "lin_(?:api|oauth|wh)_[A-Za-z0-9]{16,}" },
+    TokenRule { label: "CAPY_KEY", starts: "cap", pattern: "capy_[\\w-]{43}(?![\\w-])" },
+    TokenRule { label: "VERCEL_TOKEN", starts: "vc[a-z]", pattern: "vc[a-z]_[A-Za-z0-9]{20,}" },
+    TokenRule { label: "SENTRY_TOKEN", starts: "snt", pattern: "sntry[a-z]_[\\w+/=-]{20,}" },
+    TokenRule { label: "NPM_TOKEN", starts: "npm", pattern: "npm_[A-Za-z0-9]{30,}" },
+    TokenRule { label: "PYPI_TOKEN", starts: "pyp", pattern: "pypi-[\\w-]{30,}" },
+    TokenRule { label: "HUGGINGFACE_TOKEN", starts: "hf_", pattern: "hf_[A-Za-z0-9]{20,}" },
+    TokenRule { label: "RESEND_KEY", starts: "re_", pattern: "re_[A-Za-z0-9]{6,12}_[A-Za-z0-9]{16,}" },
+    TokenRule { label: "TAILSCALE_KEY", starts: "tsk", pattern: "tskey-[\\w-]{16,}" },
+    TokenRule { label: "INFISICAL_TOKEN", starts: "st.", pattern: "st\\.[0-9a-f]{24}\\.[\\w.-]{20,}" },
+    TokenRule { label: "DOPPLER_TOKEN", starts: "dp.", pattern: "dp\\.(?:st|pt|ct|sa|scim|audit)\\.[\\w.-]{20,}" },
+    TokenRule { label: "ONEPASSWORD_TOKEN", starts: "ops", pattern: "ops_eyJ[\\w+/=-]{20,}", accept: .Any },
+    TokenRule { label: "HASHICORP_VAULT_TOKEN", starts: "hv[sbr]", pattern: "hv[sbr]\\.[\\w-]{20,}" },
+    TokenRule { label: "POSTHOG_KEY", starts: "ph[xs]", pattern: "ph[xs]_[A-Za-z0-9]{20,}" },
+    TokenRule { label: "SENDGRID_KEY", starts: "SG.", pattern: "SG\\.[\\w-]{16,}\\.[\\w-]{16,}" },
+    TokenRule { label: "TWILIO_KEY", starts: "SK[0-9a-f]", pattern: "SK[0-9a-f]{32}(?![0-9A-Za-z])" },
+    TokenRule { label: "DISCORD_TOKEN", starts: "[MNO][A-Za-z0-9_-][A-Za-z0-9_-]", pattern: "[MNO][A-Za-z0-9_-]{23,27}\\.[A-Za-z0-9_-]{6}\\.[A-Za-z0-9_-]{27,}" },
+    TokenRule { label: "TELEGRAM_TOKEN", starts: "[0-9][0-9][0-9]", pattern: "\\d{8,10}:AA[\\w-]{33}(?![\\w-])" },
+    TokenRule { label: "FAL_KEY", starts: "[0-9a-f][0-9a-f][0-9a-f]", pattern: "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{32}(?![0-9a-f])" },
+    TokenRule { label: "VALTOWN_TOKEN", starts: "vtw", pattern: "vtwn_[A-Za-z0-9]{16,}" },
+    TokenRule { label: "NOTION_TOKEN", starts: "ntn|sec", pattern: "ntn_[A-Za-z0-9]{30,}|secret_[A-Za-z0-9]{43}(?![A-Za-z0-9])" },
+    TokenRule { label: "CLOSE_KEY", starts: "api", pattern: "api_[A-Za-z0-9]{18,}\\.[A-Za-z0-9]{18,}" },
+    TokenRule { label: "INTERCOM_TOKEN", starts: "dG9", pattern: "dG9rO[A-Za-z0-9+/]{30,}={0,2}" },
+    TokenRule { label: "AIRTABLE_TOKEN", starts: "pat", pattern: "pat[A-Za-z0-9]{14}\\.[0-9a-f]{64}" },
+    TokenRule { label: "SUPABASE_KEY", starts: "sbp|sb_", pattern: "(?:sbp|sb_secret)_[\\w-]{20,}" },
+    TokenRule { label: "CLOUDFLARE_TOKEN", starts: "cf[uak]|v1.", pattern: "cf(?:ut|at|k)_[A-Za-z0-9]{40,}|v1\\.0-[0-9a-f]{24}-[0-9a-f]{100,}" },
+    TokenRule { label: "GRAFANA_TOKEN", starts: "gl[sc]", pattern: "gl(?:sa|c)_[\\w+/=-]{20,}" },
+    TokenRule { label: "ELEVENLABS_KEY", starts: "sk_", pattern: "sk_[0-9a-f]{40,}" },
+    TokenRule { label: "GROQ_KEY", starts: "gsk", pattern: "gsk_[A-Za-z0-9]{30,}" },
+    TokenRule { label: "XAI_KEY", starts: "xai", pattern: "xai-[A-Za-z0-9]{30,}" },
+    TokenRule { label: "PERPLEXITY_KEY", starts: "ppl", pattern: "pplx-[A-Za-z0-9]{30,}" },
+    TokenRule { label: "REPLICATE_TOKEN", starts: "r8_", pattern: "r8_[A-Za-z0-9]{30,}" },
+    TokenRule { label: "DIGITALOCEAN_TOKEN", starts: "do[opr]", pattern: "do[opr]_v1_[0-9a-f]{40,}" },
+    TokenRule { label: "SHOPIFY_TOKEN", starts: "shp", pattern: "shp(?:at|ss|ca|pa)_[0-9a-fA-F]{32}" },
+    TokenRule { label: "DATABRICKS_TOKEN", starts: "dap", pattern: "dapi[0-9a-f]{32}" },
+    TokenRule { label: "FIGMA_TOKEN", starts: "fig", pattern: "figd_[\\w-]{20,}" },
+    TokenRule { label: "ATLASSIAN_TOKEN", starts: "ATA", pattern: "ATATT3[\\w=-]{40,}" },
+    TokenRule { label: "AXIOM_TOKEN", starts: "xa[ap]", pattern: "xa(?:at|pt)-[0-9a-f-]{36}" },
+]
+
+/// The scanning state for provider tokens. A pattern compiles when its first candidate appears.
+pub struct TokenScanner { starts: Prefilter, anywhere: u64, compiled: Vec<Option<Pattern>>, keeps: Vec<Option<Pattern>> }
+
+pub fn TokenScanner.new() -> TokenScanner {
+    let s = TokenScanner { starts: Prefilter.new(), anywhere: 0, compiled: [], keeps: [] }
+    for i in 0..TOKEN_RULES.len() {
+        s.starts.add_starts(TOKEN_RULES[i].starts, i)
+        if TOKEN_RULES[i].anywhere { s.anywhere |= 1u64 << i }
+        s.compiled.push(.None)
+        s.keeps.push(.None)
+    }
+    s
+}
+
+/// Whether a token can start at "at": after a non-word character, a color code, a \n escape, or %XX.
+pub fn starts_token(t: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let c = t[at - 1]
+    if !is_word(c) { return true }
+    if at >= 2 && t[at - 2] == '\\' && (c == 'n' || c == 'r' || c == 't') { return true }
+    if at >= 3 && t[at - 3] == '%' && is_hex(t[at - 2]) && is_hex(c) { return true }
+    if c != 'm' { return false }
+    let i = at - 1
+    while i > 0 && (is_digit(t[i - 1]) || t[i - 1] == ';') { i -= 1 }
+    i >= 2 && t[i - 1] == '[' && t[i - 2] == 27
+}
+
+priv fn accepts(rule: Accept, v: [u8]) -> bool {
+    match rule {
+        .Any => true,
+        .Random => is_random(v),
+        .RandomPart => has_random_part(v, '/', 0),
+        .LongEnough => v.len() >= 40,
+        .NotExample => !std.bytes.ends_with(v, "EXAMPLE"),
+    }
+}
+
+@derive(Copy)
+priv struct Hit { from: u64, to: u64 }
+
+pub fn TokenScanner.find_at(mut s: TokenScanner, rule: u64, t: [u8], at: u64, mut fuel: u64) -> Option<Hit> {
+    if !TOKEN_RULES[rule].anywhere && !starts_token(t, at) { return .None }
+    let from = at
+    if TOKEN_RULES[rule].keep.len() > 0 {
+        if s.keeps[rule] is .None { s.keeps[rule] = try { .Some(Pattern.compile(TOKEN_RULES[rule].keep)?) } catch { BadPattern { .. } => .None } }
+        let .Some(keep) = s.keeps[rule] else { return .None }
+        from = match_at(keep, t, at, mut fuel)
+        if from == NONE { return .None }
+    }
+    if s.compiled[rule] is .None { s.compiled[rule] = try { .Some(Pattern.compile(TOKEN_RULES[rule].pattern)?) } catch { BadPattern { .. } => .None } }
+    let .Some(pattern) = s.compiled[rule] else { return .None }
+    let to = match_at(pattern, t, from, mut fuel)
+    if to == NONE { .None } else { .Some(Hit { from: from, to: to }) }
+}
+
+/// The first rule from "least" on that hides something in the text, or NONE. One pass covers every rule.
+pub fn TokenScanner.find_rule(mut s: TokenScanner, t: [u8], least: u64) -> u64 {
+    if t.len() < 8 || least >= TOKEN_RULES.len() { return NONE }
+    let past: [u64; 64] = [0; 64]
+    let wanted = ~0u64 << least
+    let best = NONE
+    let fuel = t.len() * 200 + 1000000
+    for at in 0..t.len() - 2 {
+        let groups = s.starts.groups_at(t, at) & wanted
+        while groups != 0 {
+            let rule = groups.trailing_zeros()
+            groups &= groups - 1
+            if at >= past[rule] || TOKEN_RULES[rule].keep.len() > 0 {
+                if s.find_at(rule, t, at, mut fuel) is .Some(hit) && hit.from >= past[rule] {
+                    past[rule] = hit.to
+                    if accepts(TOKEN_RULES[rule].accept, t[hit.from..hit.to]) {
+                        best = rule
+                        wanted &= (1u64 << rule) - 1
+                        groups = 0
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether a token that a rule accepts starts at "at".
+pub fn TokenScanner.matches_at(mut s: TokenScanner, t: [u8], at: u64, mut past: [u64; 75], mut fuel: u64) -> bool {
+    let groups = s.starts.groups_at(t, at)
+    if groups != 0 && !starts_token(t, at) { groups &= s.anywhere }
+    while groups != 0 {
+        let rule = groups.trailing_zeros()
+        groups &= groups - 1
+        if at >= past[rule] || TOKEN_RULES[rule].keep.len() > 0 {
+            if s.find_at(rule, t, at, mut fuel) is .Some(hit) {
+                if accepts(TOKEN_RULES[rule].accept, t[hit.from..hit.to]) { return true }
+                past[rule] = hit.to
+            }
+        }
+    }
+    false
+}
+
+/// Hides every token of one rule.
+pub fn TokenScanner.hide_rule(mut s: TokenScanner, rule: u64, t: [u8], mut sink: Sink) {
+    let bit = 1u64 << rule
+    let fuel = t.len() * 200 + 1000000
+    let has_keep = TOKEN_RULES[rule].keep.len() > 0
+    let past: u64 = 0
+    for at in 0..t.len() - std.num.min(t.len(), 2) {
+        if s.starts.groups_at(t, at) & bit != 0 && (at >= past || has_keep) {
+            if s.find_at(rule, t, at, mut fuel) is .Some(hit) && hit.from >= past {
+                if accepts(TOKEN_RULES[rule].accept, t[hit.from..hit.to]) { sink.hide(t, hit.from, hit.to, TOKEN_RULES[rule].label) }
+                past = hit.to
+            }
+        }
+    }
+}

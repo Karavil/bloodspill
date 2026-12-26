@@ -1,0 +1,187 @@
+namespace bloodspill
+
+const BITS: u64 = 262144
+
+/// Building the gate costs as much as the rules need for this many bytes.
+const LEAST_TEXT: u64 = 2048
+
+/// The three-byte texts with which something secret can start. Most text holds none of them that
+/// also passes the check of its rule, so one fast pass over it replaces the pass of every rule.
+/// "loose" is for rules that can start with any digits or letters. They count only where a word starts.
+pub struct Gate { bits: Vec<u64>, loose: Vec<u64> }
+
+@inline
+priv fn hash_three(three: u32) -> u64 { (three.wrapping_mul(2654435769) >> 14).to_u64() }
+
+priv fn is_loose(rule: TokenRule) -> bool { !rule.anywhere && rule.starts.byte(0) == '[' && rule.starts.byte(rule.starts.len() - 1) == ']' }
+
+pub fn Gate.new() -> Gate {
+    let g = Gate { bits: Vec.filled(BITS / 64, 0), loose: Vec.filled(BITS / 64, 0) }
+    for i in 0..TOKEN_RULES.len() {
+        if is_loose(TOKEN_RULES[i]) { g.add_starts(TOKEN_RULES[i].starts) }
+    }
+    std.mem.swap(mut g.bits, mut g.loose)
+    for i in 0..TOKEN_RULES.len() {
+        if !is_loose(TOKEN_RULES[i]) { g.add_starts(TOKEN_RULES[i].starts) }
+    }
+    g.add_any_case("$NAME_STARTS|bas|bea|coo|?x-|&x-|?si|&si")
+    g.add_starts("WEB|log|cur|mys|mar|ssh|://|-BE|LS0|\\[RE")
+    g
+}
+
+pub fn Gate.add(mut g: Gate, a: u8, b: u8, c: u8) {
+    let at = hash_three((a.to_u32() << 16) | (b.to_u32() << 8) | c.to_u32())
+    g.bits[at >> 6] |= 1u64 << (at & 63)
+}
+
+@inline
+pub fn Gate.has(g: Gate, three: u32, t: [u8], at: u64) -> bool {
+    let place = hash_three(three)
+    let bit = 1u64 << (place & 63)
+    g.bits[place >> 6] & bit != 0 || (g.loose[place >> 6] & bit != 0 && starts_token(t, at))
+}
+
+priv fn list_bytes(class: Class) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..256u64 {
+        if class.has(i.to_u8()) { bytes.push(i.to_u8()) }
+    }
+    bytes
+}
+
+/// Adds starts in the notation of TokenRule.
+pub fn Gate.add_starts(mut g: Gate, starts: str) {
+    let s: [u8] = starts
+    let sets: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '|' {
+            i += 1
+        } else {
+            let end = if s[i] == '[' { std.bytes.find_byte(s, i, s.len(), ']') + 1 } else { i + 1 }
+            if end == i + 1 { sets.push([s[i]]) } else { sets.push(list_bytes(read_class(s, i, end, false) ?? Class.empty())) }
+            i = end
+        }
+        if sets.len() == 3 {
+            for a in sets[0] {
+                for b in sets[1] {
+                    for c in sets[2] { g.add(a, b, c) }
+                }
+            }
+            sets.clear()
+        }
+    }
+}
+
+pub fn Gate.add_any_case(mut g: Gate, starts: str) {
+    let s: [u8] = starts
+    let i: u64 = 0
+    while i + 3 <= s.len() {
+        for a in [s[i], to_upper(s[i])] {
+            for b in [s[i + 1], to_upper(s[i + 1])] {
+                for c in [s[i + 2], to_upper(s[i + 2])] { g.add(a, b, c) }
+            }
+        }
+        i += 4
+    }
+}
+
+/// Whether a line of 60 or more base64 characters ends at the line break at "at".
+priv fn ends_base64_line(t: [u8], at: u64) -> bool {
+    let end = if at > 0 && t[at - 1] == '\r' { at - 1 } else { at }
+    if end < 60 { return false }
+    for back in [1u64, 60, 30, 45, 15] {
+        if !is_base64(t[end - back]) { return false }
+    }
+    for c in t[end - 60..end] {
+        if !is_base64(c) { return false }
+    }
+    true
+}
+
+/// Where each token rule, and then each other rule, goes on after its last match.
+priv struct Progress { next: [u64; 75] }
+
+const KNOWN: u64 = 64
+const ASSIGNMENT: u64 = 65
+const URL: u64 = 66
+const AUTH: u64 = 67
+const COOKIE: u64 = 68
+const CURL: u64 = 69
+const WEBHOOK: u64 = 70
+const LOGIN: u64 = 71
+const SIGNATURE: u64 = 72
+const KEY: u64 = 73
+const ATTACHED: u64 = 74
+
+/// Whether no secret rule changes the text. A false answer can be wrong; a true answer cannot.
+pub fn Redactor.is_clean(mut r: Redactor, t: [u8]) -> bool {
+    if t.len() < 3 { return true }
+    if r.gate is .None {
+        if t.len() < LEAST_TEXT { return false }
+        let gate = Gate.new()
+        for secret in r.known.list { gate.add(secret.value.byte(0), secret.value.byte(1), secret.value.byte(2)) }
+        r.gate = .Some(move gate)
+    }
+    let line = std.bytes.find_byte(t, 0, t.len(), '\n')
+    while line < t.len() {
+        if ends_base64_line(t, line) { return false }
+        line = std.bytes.find_byte(t, line + 1, t.len(), '\n')
+    }
+    let gate: Option<Gate> = .None
+    std.mem.swap(mut r.gate, mut gate)
+    let counts = r.sink.counts
+    r.sink.counts = false
+    let clean = match gate {
+        .Some(g) => r.passes(g, t),
+        .None => false,
+    }
+    std.mem.swap(mut r.gate, mut gate)
+    r.sink.counts = counts
+    r.sink.out.clear()
+    r.sink.copied = 0
+    r.sink.changed = false
+    clean
+}
+
+priv fn Redactor.passes(mut r: Redactor, gate: Gate, t: [u8]) -> bool {
+    let progress = Progress { next: [0; 75] }
+    let fuel = t.len() * 200 + 1000000
+    let three = (t[0].to_u32() << 8) | t[1].to_u32()
+    for i in 2..t.len() {
+        three = ((three << 8) | t[i].to_u32()) & 16777215
+        if gate.has(three, t, i - 2) && r.changes_at(t, i - 2, mut progress, mut fuel) { return false }
+    }
+    true
+}
+
+/// Whether a rule that starts at "at" changes the text. The sink is only a place to see it.
+priv fn Redactor.changes_at(mut r: Redactor, t: [u8], at: u64, mut p: Progress, mut fuel: u64) -> bool {
+    r.sink.copied = 0
+    if r.has(SECRETS_TOKENS) && r.tokens.matches_at(t, at, mut p.next, mut fuel) { return true }
+    if r.has(SECRETS_ENV) && at >= p.next[KNOWN] { p.next[KNOWN] = r.known.hide_at(t, at, mut r.sink) }
+    if r.has(SECRETS_ASSIGNMENTS) && at >= p.next[ASSIGNMENT] && r.names.groups_at(t, at) != 0 {
+        p.next[ASSIGNMENT] = hide_assignment_at(t, at, mut r.sink, mut r.scratch)
+    }
+    let c = t[at]
+    if c == ':' && r.has(SECRETS_URLS) && at >= p.next[URL] && t[at + 1] == '/' && t[at + 2] == '/' {
+        let next = hide_url_token_at(t, at, mut r.sink)
+        p.next[URL] = std.num.min(next, hide_url_password_at(t, at, mut r.sink))
+    }
+    if r.has(SECRETS_HEADERS) {
+        if (c | 32) == 'b' && at >= p.next[AUTH] { p.next[AUTH] = hide_auth_scheme_at(t, at, mut r.sink, mut r.scratch) }
+        if (c | 32) == 'c' {
+            if at >= p.next[COOKIE] { p.next[COOKIE] = hide_cookie_at(t, at, mut r.sink) }
+            if at >= p.next[CURL] && has_at(t, at, "curl") { p.next[CURL] = hide_curl_password_at(t, at, mut r.sink) }
+        }
+        if (c == '?' || c == '&') && at >= p.next[SIGNATURE] { p.next[SIGNATURE] = hide_signature_at(t, at, mut r.sink) }
+        if c == 'W' && at >= p.next[WEBHOOK] && has_at(t, at, "WEBHOOK") { p.next[WEBHOOK] = hide_webhook_path_at(t, at, mut r.sink) }
+        if at >= p.next[ATTACHED] && starts_password_client(t, at) { p.next[ATTACHED] = hide_attached_password_at(t, at, mut r.sink) }
+        if c == 'l' && at >= p.next[LOGIN] && has_at(t, at, "login") { p.next[LOGIN] = hide_netrc_password_at(t, at, mut r.sink) }
+    }
+    if r.has(SECRETS_KEYS) {
+        if c == '-' && at >= p.next[KEY] + 4 && has_at(t, at, "-BEGIN ") { p.next[KEY] = hide_inline_key_at(t, at - 4, mut r.sink) }
+        if c == 'L' && at >= p.next[KEY] && has_at(t, at, ENCODED_KEY_MARKER) { p.next[KEY] = hide_encoded_key_at(t, at, mut r.sink, mut r.scratch) }
+    }
+    r.sink.changed || (c == '[' && has_at(t, at, AWS_ID_LABEL))
+}

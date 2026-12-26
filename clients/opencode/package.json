@@ -1,0 +1,25 @@
+{
+  "name": "opencode-bloodspill",
+  "version": "0.2.0",
+  "description": "Redacts secrets, and optionally personal data, from OpenCode tool output before the model reads it.",
+  "type": "module",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "security",
+    "secrets",
+    "pii",
+    "redaction"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "files": [
+    "src",
+    "lib",
+    "shells",
+    "README.md"
+  ]
+}

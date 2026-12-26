@@ -1,0 +1,70 @@
+namespace bloodspill
+
+/// Finds places where one of up to 64 groups may start, from the first three bytes.
+pub struct Prefilter { first: [u64; 256], second: [u64; 256], third: [u64; 256] }
+
+pub fn Prefilter.new() -> Prefilter { Prefilter { first: [0; 256], second: [0; 256], third: [0; 256] } }
+
+/// The groups that may start at "at".
+@inline
+pub fn Prefilter.groups_at(f: Prefilter, t: [u8], at: u64) -> u64 {
+    f.first[t[at]] & f.second[t[at + 1]] & f.third[t[at + 2]]
+}
+
+pub fn Prefilter.add(mut f: Prefilter, a: u8, b: u8, c: u8, group: u64) {
+    let bit = 1u64 << group
+    f.first[a] |= bit
+    f.second[b] |= bit
+    f.third[c] |= bit
+}
+
+priv fn add_class(mut table: [u64; 256], class: Class, bit: u64) {
+    for i in 0..256u64 {
+        if class.has(i.to_u8()) { table[i] |= bit }
+    }
+}
+
+/// Adds "starts": three characters or [classes] for each way to start, separated by "|".
+pub fn Prefilter.add_starts(mut f: Prefilter, starts: str, group: u64) {
+    let s: [u8] = starts
+    let bit = 1u64 << group
+    let i: u64 = 0
+    let position: u64 = 0
+    while i < s.len() {
+        if s[i] == '|' {
+            i += 1
+            position = 0
+        } else {
+            let end = if s[i] == '[' { std.bytes.find_byte(s, i, s.len(), ']') + 1 } else { i + 1 }
+            if end == i + 1 {
+                if position == 0 { f.first[s[i]] |= bit }
+                if position == 1 { f.second[s[i]] |= bit }
+                if position == 2 { f.third[s[i]] |= bit }
+            } else {
+                let class = read_class(s, i, end, false) ?? Class.empty()
+                if position == 0 { add_class(mut f.first, class, bit) }
+                if position == 1 { add_class(mut f.second, class, bit) }
+                if position == 2 { add_class(mut f.third, class, bit) }
+            }
+            i = end
+            position += 1
+        }
+    }
+}
+
+/// Lets every group start in any case.
+pub fn Prefilter.fold(mut f: Prefilter) {
+    for i in 0..26u64 {
+        let up = 65 + i
+        let low = up + 32
+        let a = f.first[low] | f.first[up]
+        let b = f.second[low] | f.second[up]
+        let c = f.third[low] | f.third[up]
+        f.first[low] = a
+        f.first[up] = a
+        f.second[low] = b
+        f.second[up] = b
+        f.third[low] = c
+        f.third[up] = c
+    }
+}

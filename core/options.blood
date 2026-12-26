@@ -1,0 +1,155 @@
+namespace bloodspill
+
+const CONFIG_NAME: str = ".bloodspill.toml"
+const MAX_CONFIG: u64 = 1048576
+const MAX_PARENTS: u64 = 16
+
+@derive(Copy, Eq)
+pub enum Mode { Filter, Check, Json, Exec, Attach, Version, Help }
+
+/// What the command line asks for.
+pub struct Options {
+    mode: Mode = .Filter
+    config: Option<str> = .None
+    enable: u32 = 0
+    disable: u32 = 0
+    categories: Option<u32> = .None
+    without_model: bool = false
+    rest: Vec<std.bytes.Bytes> = []
+}
+
+pub struct BadOption { reason: str }
+
+/// Reads the command line. After "exec" or "attach" and their own options, the rest stays as it is.
+pub fn read_options(arguments: Vec<std.bytes.Bytes>) -> Options fails { BadOption } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < arguments.len() {
+        let argument = arguments[i].view_of()
+        let equals = std.bytes.find_byte(argument, 0, argument.len(), '=')
+        let name = argument[..equals]
+        if !has_at(argument, 0, "-") && (o.mode == .Exec || o.mode == .Attach) { break }
+        i += 1
+        if std.bytes.eq(argument, "exec") {
+            o.mode = .Exec
+        } else if std.bytes.eq(argument, "attach") {
+            o.mode = .Attach
+        } else if std.bytes.eq(argument, "--redact") {
+            o.mode = .Filter
+        } else if std.bytes.eq(argument, "--check") {
+            o.mode = .Check
+        } else if std.bytes.eq(argument, "--json") {
+            o.mode = .Json
+        } else if std.bytes.eq(argument, "--no-model") {
+            o.without_model = true
+        } else if std.bytes.eq(argument, "--version") || std.bytes.eq(argument, "-V") {
+            o.mode = .Version
+        } else if std.bytes.eq(argument, "--help") || std.bytes.eq(argument, "-h") {
+            o.mode = .Help
+        } else if std.bytes.eq(name, "--config") || std.bytes.eq(name, "--enable") || std.bytes.eq(name, "--disable") || std.bytes.eq(name, "--categories") {
+            let shown = std.bytes.to_str(name) ?? ""
+            let value = argument[std.num.min(equals + 1, argument.len())..]
+            if equals == argument.len() {
+                if i == arguments.len() { fail BadOption { reason: "$shown needs a value" } }
+                value = arguments[i].view_of()
+                i += 1
+            }
+            if std.bytes.eq(name, "--config") {
+                o.config = .Some(std.bytes.to_str(value) ?? "")
+            } else {
+                let bits = try { read_categories(value)? } catch { BadConfig { reason, .. } => fail BadOption { reason: "$shown: $reason" } }
+                if std.bytes.eq(name, "--enable") {
+                    o.enable |= bits
+                } else if std.bytes.eq(name, "--disable") {
+                    o.disable |= bits
+                } else {
+                    o.categories = .Some(bits)
+                }
+            }
+        } else {
+            let shown = std.bytes.to_str(argument) ?? "?"
+            fail BadOption { reason: "$shown is not an option. Run bloodspill --help" }
+        }
+    }
+    for argument in arguments.view_of()[i..] { o.rest.push(argument.clone()) }
+    o
+}
+
+/// The settings with a line for each mistake that did not stop bloodspill.
+pub struct Loaded { settings: Settings, warnings: Vec<str> }
+
+/// The value of a variable, or "" when it is not set.
+pub fn read_variable(environment: Vec<std.bytes.Bytes>, name: str) -> [u8] {
+    for i in 0..environment.len() {
+        let size = environment[i].len()
+        if has_at(environment[i], 0, name) && size > name.len() && environment[i].byte(name.len()) == '=' { return environment[i].view_range(name.len() + 1, size) }
+    }
+    ""
+}
+
+/// Whether the environment turns redaction off.
+pub fn is_unhidden(environment: Vec<std.bytes.Bytes>) -> bool {
+    std.bytes.eq(read_variable(environment, "BLOODSPILL_UNHIDE"), "1") || std.bytes.eq(read_variable(environment, "CAPY_UNHIDE_SECRETS"), "1")
+}
+
+pub fn Loaded.add_file(mut l: Loaded, path: str, author: Author, must_exist: bool) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_regular_bounded(path, MAX_CONFIG)? } catch {
+        std.sys.IoError { .. } => {
+            if must_exist { l.warnings.push("cannot read $path") }
+            return false
+        },
+    }
+    try { l.settings.read_config(text, author)? } catch { BadConfig { line, reason } => l.warnings.push("$path line $line: $reason") }
+    true
+}
+
+/// Applies the config of the project that holds the current directory.
+pub fn Loaded.add_project(mut l: Loaded) needs { std.sys.Fs } {
+    let prefix = "".clone()
+    for _ in 0..MAX_PARENTS {
+        if l.add_file("$prefix$CONFIG_NAME", .Project, false) { return }
+        if std.sys.Fs.exists("${prefix}.git") ?? false { return }
+        prefix.push("../")
+    }
+}
+
+pub fn Loaded.read_list(mut l: Loaded, name: str, value: [u8]) -> u32 {
+    try { read_categories(value)? } catch {
+        BadConfig { reason, .. } => {
+            l.warnings.push("$name: $reason")
+            0
+        },
+    }
+}
+
+/// Collects the settings. Each step wins over the one before it: defaults, the user's file, the
+/// project's file, the environment, and the command line. A file that is named replaces both files.
+pub fn load_settings(o: Options, environment: Vec<std.bytes.Bytes>) -> Loaded needs { std.sys.Fs } {
+    let l = Loaded { settings: Settings.new(), warnings: [] }
+    let named = match o.config {
+        .Some(path) => path.clone(),
+        .None => std.bytes.to_str(read_variable(environment, "BLOODSPILL_CONFIG")) ?? "",
+    }
+    if named != "" {
+        let _ = l.add_file(named, .User, true)
+    } else {
+        let home = std.bytes.to_str(read_variable(environment, "HOME")) ?? ""
+        let base = std.bytes.to_str(read_variable(environment, "XDG_CONFIG_HOME")) ?? ""
+        if base == "" { base = "$home/.config" }
+        let _ = l.add_file("$base/bloodspill/config.toml", .User, false)
+        l.add_project()
+    }
+    let model = read_variable(environment, "BLOODSPILL_MODEL")
+    if model.len() > 0 {
+        l.settings.model.enabled = true
+        l.settings.model.path = copy_bytes(model)
+    }
+    if o.without_model || std.bytes.eq(read_variable(environment, "BLOODSPILL_NO_MODEL"), "1") { l.settings.model.enabled = false }
+    let only = l.read_list("BLOODSPILL_CATEGORIES", read_variable(environment, "BLOODSPILL_CATEGORIES"))
+    if only != 0 { l.settings.categories = only }
+    let disable = l.read_list("BLOODSPILL_DISABLE", read_variable(environment, "BLOODSPILL_DISABLE"))
+    l.settings.apply(0, disable)
+    if o.categories is .Some(bits) { l.settings.categories = bits }
+    l.settings.apply(o.enable, o.disable)
+    l
+}

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stands in for the shell of the same name. It takes that shell's arguments,
+# which end with "-c" and the command, and runs them under "bloodspill exec".
+
+if ! command -v "${BLOODSPILL_BIN:-bloodspill}" >/dev/null 2>&1; then
+  if [ "$BLOODSPILL_FAIL_OPEN" = 1 ] || [ "$BLOODSPILL_UNHIDE" = 1 ] || [ "$CAPY_UNHIDE_SECRETS" = 1 ]; then
+    exec "$BLOODSPILL_SHELL" "$@"
+  fi
+  echo "bloodspill: not found on PATH or at BLOODSPILL_BIN, so this command did not run. Install bloodspill, or start the command with BLOODSPILL_UNHIDE=1 to run it without redaction." >&2
+  exit 127
+fi
+
+remaining=$#
+while [ "$remaining" -gt 2 ]; do
+  set -- "$@" "$1"
+  shift
+  remaining=$((remaining - 1))
+done
+command=$2
+shift 2
+
+exec "${BLOODSPILL_BIN:-bloodspill}" exec "$BLOODSPILL_SHELL" "$@" 3<<END_OF_COMMAND
+$command
+END_OF_COMMAND

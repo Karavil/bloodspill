@@ -1,0 +1,226 @@
+namespace bloodspill
+
+/// A rule of the user. It matches a pattern or a list of exact values.
+pub struct CustomRule { label: std.bytes.Bytes, pattern: Option<Pattern>, values: Vec<std.bytes.Bytes> }
+
+/// What stays readable although a rule matches it.
+pub struct Allow {
+    values: Vec<std.bytes.Bytes> = []
+    domains: Vec<std.bytes.Bytes> = []
+    patterns: Vec<Pattern> = []
+}
+
+/// An empty path means the network that is built in.
+pub struct ModelSettings { enabled: bool, path: std.bytes.Bytes, threshold: Option<f32> }
+
+/// What to redact. It does not say where the text comes from or where it goes.
+pub struct Settings {
+    categories: u32
+    allow: Allow
+    rules: Vec<CustomRule>
+    private_ips: bool
+    model: ModelSettings
+}
+
+pub fn Settings.new() -> Settings {
+    Settings {
+        categories: DEFAULT_CATEGORIES
+        allow: Allow {}
+        rules: []
+        private_ips: false
+        model: ModelSettings { enabled: true, path: std.bytes.Bytes.new(), threshold: .None }
+    }
+}
+
+/// Who wrote a config file. A file that came with a project can add rules, but it cannot turn
+/// redaction off, because the user may not have read it.
+@derive(Copy, Eq)
+pub enum Author { User, Project }
+
+@derive(Copy, Eq)
+priv enum Section { Top, Allow, Ip, Model, Rule }
+
+/// Turns on, and then off, the listed categories.
+pub fn Settings.apply(mut s: Settings, enable: u32, disable: u32) { s.categories = (s.categories | enable) & ~disable }
+
+/// The categories in a list with commas or spaces, such as "secrets,pii.email".
+pub fn read_categories(t: [u8]) -> u32 fails { BadConfig } {
+    let bits: u32 = 0
+    let from: u64 = 0
+    for i in 0..=t.len() {
+        if i == t.len() || t[i] == ',' || is_space(t[i]) {
+            if i > from {
+                let bit = read_category(t[from..i])
+                if bit == 0 { fail BadConfig { line: 0, reason: describe_unknown_category(t[from..i]) } }
+                bits |= bit
+            }
+            from = i + 1
+        }
+    }
+    bits
+}
+
+priv fn describe_unknown_category(name: [u8]) -> str {
+    let names = "secrets, pii, all".clone()
+    for i in 0..CATEGORIES.len() {
+        names.push(", ")
+        names.push(CATEGORIES[i].name)
+    }
+    let shown = std.bytes.to_str(name) ?? "?"
+    "\"$shown\" is not a category. The categories are $names"
+}
+
+/// Applies a config file. After a mistake, the lines above it stay in effect.
+pub fn Settings.read_config(mut s: Settings, t: [u8], author: Author) fails { BadConfig } {
+    let enable: u32 = 0
+    let disable: u32 = 0
+    let result = try s.read_lines(t, author, mut enable, mut disable)
+    s.apply(enable, disable)
+    result?
+}
+
+pub fn Settings.read_lines(mut s: Settings, t: [u8], author: Author, mut enable: u32, mut disable: u32) fails { BadConfig } {
+    let section: Section = .Top
+    let section_at: u64 = 0
+    let at: u64 = if t.len() >= 3 && t[0] == 0xef && t[1] == 0xbb && t[2] == 0xbf { 3 } else { 0 }
+    loop {
+        skip_trivia(t, mut at, true)
+        if at >= t.len() || t[at] == '[' {
+            if section == .Rule { check_rule(t, section_at, s.rules[s.rules.len() - 1])? }
+            if at >= t.len() { return }
+            section_at = at
+            section = read_section(t, mut at)?
+            if section == .Rule { s.rules.push(CustomRule { label: std.bytes.Bytes.new(), pattern: .None, values: [] }) }
+            end_line(t, mut at)?
+        } else {
+            let from = at
+            let key = std.bytes.to_str(read_key(t, mut at)) ?? ""
+            if key == "" { fail bad_at(t, at, "a key such as enable must start this line") }
+            skip_trivia(t, mut at, false)
+            if at >= t.len() || t[at] != '=' { fail bad_at(t, at, "an = is missing after $key") }
+            at += 1
+            skip_trivia(t, mut at, false)
+            if author == .Project && !(section == .Rule || (section == .Top && key == "enable") || section == .Ip) {
+                fail bad_at(t, from, "a project file can only set enable, [ip], and [[rule]]. To trust all of it, set BLOODSPILL_CONFIG to its path")
+            }
+            s.read_value(section, key, t, mut at, mut enable, mut disable)?
+            end_line(t, mut at)?
+        }
+    }
+}
+
+priv fn read_section(t: [u8], mut at: u64) -> Section fails { BadConfig } {
+    let from = at
+    let end = std.bytes.find_byte(t, at, t.len(), ']')
+    if end < t.len() && has_at(t, at, "[[") && end + 1 < t.len() && t[end + 1] == ']' { end += 1 }
+    at = std.num.min(end + 1, t.len())
+    let name = t[from..at]
+    if std.bytes.eq(name, "[allow]") { return .Allow }
+    if std.bytes.eq(name, "[ip]") { return .Ip }
+    if std.bytes.eq(name, "[model]") { return .Model }
+    if std.bytes.eq(name, "[[rule]]") { return .Rule }
+    fail bad_at(t, from, "this section is unknown. The sections are [allow], [ip], [model], and [[rule]]")
+}
+
+pub fn Settings.read_value(mut s: Settings, section: Section, key: str, t: [u8], mut at: u64, mut enable: u32, mut disable: u32) fails { BadConfig } {
+    let from = at
+    match section {
+        .Top => {
+            if key == "enable" {
+                enable |= read_category_list(t, mut at)?
+                return
+            }
+            if key == "disable" {
+                disable |= read_category_list(t, mut at)?
+                return
+            }
+        },
+        .Allow => {
+            if key == "values" {
+                s.allow.values.append_move(read_strings(t, mut at)?)
+                return
+            }
+            if key == "domains" {
+                s.allow.domains.append_move(read_strings(t, mut at)?)
+                return
+            }
+            if key == "patterns" {
+                for value in read_strings(t, mut at)? { s.allow.patterns.push(compile_setting(t, from, value)?) }
+                return
+            }
+        },
+        .Ip => {
+            if key == "private" {
+                s.private_ips = read_flag(t, mut at)?
+                return
+            }
+        },
+        .Model => {
+            if key == "enabled" {
+                s.model.enabled = read_flag(t, mut at)?
+                return
+            }
+            if key == "path" {
+                s.model.path = read_string(t, mut at)?
+                return
+            }
+            if key == "threshold" {
+                s.model.threshold = .Some(read_fraction(t, mut at)?)
+                return
+            }
+        },
+        .Rule => {
+            let last = s.rules.len() - 1
+            if key == "label" {
+                let label = read_string(t, mut at)?
+                if !is_label(label) { fail bad_at(t, from, "a label must have 1 to 40 characters from A-Z, 0-9, and _") }
+                s.rules[last].label = move label
+                return
+            }
+            if key == "pattern" {
+                s.rules[last].pattern = .Some(compile_setting(t, from, read_string(t, mut at)?)?)
+                return
+            }
+            if key == "values" {
+                s.rules[last].values = read_strings(t, mut at)?
+                for value in s.rules[last].values {
+                    if value.len() < 4 { fail bad_at(t, from, "each value must have at least 4 characters") }
+                }
+                return
+            }
+        },
+    }
+    fail bad_at(t, from, "$key is not a setting of this section")
+}
+
+priv fn read_category_list(t: [u8], mut at: u64) -> u32 fails { BadConfig } {
+    let from = at
+    let bits: u32 = 0
+    for name in read_strings(t, mut at)? {
+        let bit = read_category(name)
+        if bit == 0 { fail bad_at(t, from, describe_unknown_category(name)) }
+        bits |= bit
+    }
+    bits
+}
+
+priv fn compile_setting(t: [u8], at: u64, source: [u8]) -> Pattern fails { BadConfig } {
+    try { Pattern.compile(source)? } catch {
+        BadPattern { at: place, reason } => {
+            let column = place + 1
+            fail bad_at(t, at, "the pattern is wrong at character $column: $reason")
+        },
+    }
+}
+
+priv fn is_label(label: [u8]) -> bool {
+    for c in label {
+        if !(is_upper(c) || is_digit(c) || c == '_') { return false }
+    }
+    label.len() > 0 && label.len() <= 40
+}
+
+priv fn check_rule(t: [u8], at: u64, rule: CustomRule) fails { BadConfig } {
+    if rule.label.len() == 0 { fail bad_at(t, at, "this rule has no label") }
+    if rule.pattern is .None && rule.values.len() == 0 { fail bad_at(t, at, "this rule needs a pattern or values") }
+}

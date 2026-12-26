@@ -1,0 +1,43 @@
+namespace bloodspill
+
+/// The value of a base64 or base64url digit, or 255.
+priv fn read_digit(c: u8) -> u8 {
+    if is_upper(c) { return c - 'A' }
+    if is_lower(c) { return c - 'a' + 26 }
+    if is_digit(c) { return c - '0' + 52 }
+    if c == '+' || c == '-' { return 62 }
+    if c == '/' || c == '_' { return 63 }
+    255
+}
+
+/// Decodes base64 and skips line breaks, padding, and any other byte.
+pub fn decode_base64(t: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let held: u32 = 0
+    let bits: u32 = 0
+    for c in t {
+        let digit = read_digit(c)
+        if digit != 255 {
+            held = ((held << 6) | digit.to_u32()) & 65535
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                out.push_byte((held >> bits).to_u8())
+            }
+        }
+    }
+}
+
+/// Appends whole groups of three bytes as base64, so no padding is written.
+pub fn push_base64(mut out: std.bytes.Bytes, t: [u8], for_url: bool) {
+    let digits: [u8] = if for_url { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+    let at: u64 = 0
+    while at + 3 <= t.len() {
+        let x = (t[at].to_u32() << 16) | (t[at + 1].to_u32() << 8) | t[at + 2].to_u32()
+        out.push_byte(digits[(x >> 18) & 63])
+        out.push_byte(digits[(x >> 12) & 63])
+        out.push_byte(digits[(x >> 6) & 63])
+        out.push_byte(digits[x & 63])
+        at += 3
+    }
+}

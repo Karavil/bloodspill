@@ -1,0 +1,63 @@
+namespace bloodspill
+
+/// The texts hold made-up tokens. The mask keeps secret scanners from reporting them.
+const TEXT_MASK: u8 = 90
+
+priv struct Cursor { at: u64 }
+
+priv fn Cursor.next_u32(mut c: Cursor, file: [u8]) -> u64 {
+    let value = std.bytes.load_u32_le(file, c.at).to_u64()
+    c.at += 4
+    value
+}
+
+priv fn read_spans(mut c: Cursor, file: [u8], count: u64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for _ in 0..count {
+        let from = c.next_u32(file)
+        let to = c.next_u32(file)
+        spans.push(Span { from: from, to: to, class: c.next_u32(file) })
+    }
+    spans
+}
+
+priv fn is_same(a: Vec<Span>, b: Vec<Span>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].from != b[i].from || a[i].to != b[i].to || a[i].class != b[i].class { return false }
+    }
+    true
+}
+
+test "the embedded network scores as the one that was trained" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read_regular_bounded("model/reference_vectors.bin", 1048576)?
+        let model = Model.parse(WEIGHTS)?
+        let c = Cursor { at: 4 }
+        let count = c.next_u32(file)
+        assert has_at(file, 0, "BSRX") && count == 50
+        for _ in 0..count {
+            let length = c.next_u32(file)
+            let secret_count = c.next_u32(file)
+            let all_count = c.next_u32(file)
+            let text: Vec<u8> = []
+            for byte in file.view_range(c.at, c.at + length) { text.push(byte ^ TEXT_MASK) }
+            model.score(text)
+            c.at += length
+            let worst: f32 = 0.0
+            for i in 0..length {
+                let keep = read_f32(file, c.at)
+                for class in 0..CLASSES {
+                    let expected = read_f32(file, c.at + class * 4) - keep
+                    let difference = model.margins[i * CLASSES + class] - expected
+                    worst = if difference > worst { difference } else if -difference > worst { -difference } else { worst }
+                }
+                c.at += CLASSES * 4
+            }
+            assert worst < 0.0001
+            assert is_same(model.list_spans(text, 62, .None), read_spans(mut c, file, secret_count))
+            assert is_same(model.list_spans(text, 2046, .None), read_spans(mut c, file, all_count))
+        }
+        assert c.at == file.len()
+    }
+}

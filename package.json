@@ -1,0 +1,23 @@
+{
+  "name": "bloodspill",
+  "version": "0.2.0",
+  "description": "Hides secrets in shell output before a coding agent sees them.",
+  "license": "MIT",
+  "author": "Alp Karavil",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Karavil/bloodspill.git"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "test": "blood test core && bun test ./tests && bun run test:clients",
+    "test:clients": "BLOODSPILL_TEST_BIN=\"$PWD/build/bloodspill\" node --test clients/tests/*.test.mjs",
+    "typecheck": "tsc --noEmit -p .",
+    "benchmark": "bun tests/benchmark.ts && bun bench/run.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  }
+}

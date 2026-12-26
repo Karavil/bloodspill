@@ -1,0 +1,471 @@
+namespace bloodspill
+
+const CONTEXT: u64 = 48
+const LONG_LINE: u64 = 256
+const MAX_WINDOW: u64 = 4096
+
+/// How far a value can be from the word that hints at it, as in "using the signing secret value".
+const CUE_REACH: u64 = 48
+const NAME_REACH: u64 = 6
+const LEAST_RANDOM: u64 = 16
+const MOST_RANDOM: u64 = 160
+
+/// The network with what it needs to run. It is unpacked when the first candidate appears. An empty
+/// file means the built-in weights.
+pub struct Neural { file: std.bytes.Bytes, model: Option<Model>, threshold: Option<f32>, words: Option<WordScan> }
+
+pub fn Neural.new(move file: std.bytes.Bytes, threshold: Option<f32>) -> Neural { Neural { file: move file, model: .None, threshold: threshold, words: .None } }
+
+/// The category and label of each class of the network. Class 0 means "keep". The rules find email
+/// addresses and card numbers better, so those classes are not used.
+const CLASS_CATEGORIES: [u32; 11] = [
+    0, SECRETS_GENERIC, SECRETS_TOKENS, SECRETS_ASSIGNMENTS, SECRETS_URLS, SECRETS_KEYS, 0, PII_SSN, PII_PHONE, 0, PII_OTHER,
+]
+const CLASS_LABELS: [str; 11] = ["", "SECRET", "API_KEY", "PASSWORD", "DB_CRED", "PRIVATE_KEY", "EMAIL", "SSN", "PHONE", "CREDIT_CARD", "PII"]
+const SECRET_CLASSES: u32 = 62
+const SSN: u64 = 7
+const PHONE: u64 = 8
+const PERSONAL: u64 = 10
+
+priv fn read_mask(categories: u32) -> u32 {
+    let mask: u32 = 0
+    for c in 1..CLASSES {
+        if categories & CLASS_CATEGORIES[c] != 0 { mask |= 1u32 << c.to_u32() }
+    }
+    mask
+}
+
+const DIGIT: u8 = 1
+const LOWER: u8 = 2
+const UPPER: u8 = 4
+const AT_SIGN: u8 = 8
+const OTHER: u8 = 16
+
+/// The kind of each byte that a value can hold, and 0 for the bytes around it.
+priv fn build_kinds() -> [u8; 256] {
+    let kinds: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        if is_digit(c) { kinds[i] = DIGIT }
+        if is_lower(c) { kinds[i] = LOWER }
+        if is_upper(c) { kinds[i] = UPPER }
+        if c == '@' { kinds[i] = AT_SIGN }
+        if c == '+' || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' { kinds[i] = OTHER }
+    }
+    kinds
+}
+
+/// Whether the value is a hash or an ID: only hex digits and "-".
+priv fn is_hex_id(v: [u8]) -> bool {
+    for c in v {
+        if !is_hex(c) && c != '-' { return false }
+    }
+    true
+}
+
+/// Whether the value is an ID such as 01ARZ3NDEKTSV4RRFFQ69G5FAV.
+priv fn is_ulid(v: [u8]) -> bool {
+    if v.len() != 26 || v[0] != '0' { return false }
+    for c in v {
+        if !is_upper(c) && !is_digit(c) { return false }
+    }
+    true
+}
+
+/// Whether the run ends like a file name, such as "chart_9f2kQ.png".
+priv fn is_file_name(v: [u8]) -> bool {
+    let n = v.len()
+    let i = n
+    while i > 0 && n - i < 6 && is_alnum(v[i - 1]) { i -= 1 }
+    i > 1 && i < n && v[i - 1] == '.' && !is_digit(v[i])
+}
+
+/// Whether letters, digits, and cases alternate as they do in a generated value and not in names
+/// such as "ProfileV2NameParseError".
+priv fn is_mixed(v: [u8]) -> bool {
+    let changes: u64 = 0
+    for i in 1..v.len() {
+        let a = v[i - 1]
+        let b = v[i]
+        if is_alnum(a) && is_alnum(b) && (is_digit(a) != is_digit(b) || (is_lower(a) && is_upper(b))) { changes += 1 }
+    }
+    changes * 4 >= v.len()
+}
+
+/// Whether the run looks like a secret that a program made.
+priv fn is_random_value(v: [u8], least: u64) -> bool {
+    if v.len() < least || v.len() > MOST_RANDOM || is_hex_id(v) || is_ulid(v) || is_file_name(v) { return false }
+    if has_at(v, 0, "sha") || has_at(v, 0, "0x") || has_at(v, 0, "age1") || has_at(v, 0, "AAAA") { return false }
+    let slashes: u64 = 0
+    for c in v {
+        if c == '/' { slashes += 1 }
+        if c == '@' || c == '.' { return false }
+    }
+    if slashes > 0 && (slashes * 12 > v.len() || contains(v, "-") || contains(v, "_")) { return false }
+    is_mixed(v) && is_random(v)
+}
+
+const NAMES: [str; 12] = ["password", "passwd", "passphrase", "passcode", "pass", "pwd", "secret", "token", "apikey", "key", "credentials", "credential"]
+const HINTS: [str; 10] = ["secrets", "tokens", "keys", "auth", "bearer", "hmac", "signing", "session", "creds", "private"]
+const PERSONAL_CUES: [str; 19] = [
+    "address", "dob", "birth", "born", "street", "apt", "suite", "road", "avenue", "ave", "blvd", "iban", "passport", "license", "licence", "lane", "terrace",
+    "drive", "court",
+]
+
+/// Whether a word starts at "at": after a sign, or as in "signingKey".
+priv fn starts_word(t: [u8], at: u64) -> bool { at == 0 || !is_letter(t[at - 1]) || (is_upper(t[at]) && is_lower(t[at - 1])) }
+
+/// Whether the run ends with one of the words, such as "client_secret" or "signingKey".
+priv fn ends_with_word(run: [u8], words: [str]) -> bool {
+    let last = run[run.len() - 1] | 32
+    for word in words {
+        if word.byte(word.len() - 1) == last && ends_with_any_case(run, word) && starts_word(run, run.len() - word.len()) { return true }
+    }
+    false
+}
+
+/// The letters that NAMES and HINTS end with.
+const LAST_LETTERS: str = "destylhrcgn"
+
+priv fn can_end_word(c: u8) -> bool {
+    for last in std.bytes.of_str(LAST_LETTERS) {
+        if c | 32 == last { return true }
+    }
+    false
+}
+
+const BIRTH_LABELS: [str; 5] = ["dob", "birthday", "birthdate", "birth", "born"]
+const SSN_LABELS: [str; 5] = ["ssn", "social", "itin", "tin", "taxpayer"]
+const PHONE_LABELS: [str; 9] = ["phone", "telephone", "mobile", "cell", "tel", "sms", "call", "fax", "contact"]
+const LABEL_REACH: u64 = 32
+
+/// Whether one of the words is in the text, not counting parts of longer words.
+priv fn has_word(t: [u8], words: [str]) -> bool {
+    for at in 0..t.len() {
+        if is_letter(t[at]) && starts_word(t, at) {
+            let end = match_first_any_case(t, at, words)
+            if end != NONE && (end == t.len() || !is_lower(t[end])) { return true }
+        }
+    }
+    false
+}
+
+/// The end of a value that a name or a quote leads to.
+priv fn find_value_end(line: [u8], from: u64) -> u64 {
+    let quote: u8 = if from > 0 && is_quote(line[from - 1]) { line[from - 1] } else { 0 }
+    let i = from
+    while i < line.len() {
+        let c = line[i]
+        if c == quote || (quote == 0 && (is_space(c) || is_quote(c) || c == ',' || c == ';' || c == ')' || c == '<' || c == '&')) { break }
+        i += 1
+    }
+    i
+}
+
+/// Whether the value after a name can be a password that a person chose.
+priv fn is_chosen_value(v: [u8], is_flag: bool, is_quoted: bool) -> bool {
+    if v.len() < 7 || v.len() > 64 || is_placeholder(v) { return false }
+    let digits: u64 = 0
+    let letters: u64 = 0
+    let humps: u64 = 0
+    for i in 0..v.len() {
+        let c = v[i]
+        if is_digit(c) { digits += 1 }
+        if is_letter(c) { letters += 1 }
+        if i > 0 && is_upper(c) && is_lower(v[i - 1]) { humps += 1 }
+        if c == '(' || c == '[' || c == '{' || c == '$' || c == '/' || c == '\\' || c == ' ' || c == '<' || c == '=' || c == ':' || c > 126 { return false }
+    }
+    if letters < 3 || humps > 2 || v[0] == '-' || v[0] == '.' { return false }
+    digits > 0 && (is_flag || is_quoted || !is_code_reference(v))
+}
+
+/// Whether t[from..to] is "pass" as a test runner prints it, and not a name as in "db_pass" or "pass: x".
+priv fn is_result(t: [u8], from: u64, to: u64) -> bool {
+    to - from == 4 && t[from] | 32 == 'p' && (from == 0 || !is_name(t[from - 1])) && to < t.len() && is_blank(t[to])
+}
+
+/// The words, longer ones first, without which a line holds nothing for the network to read.
+priv fn list_words(mask: u32) -> Vec<str> {
+    let words: Vec<str> = []
+    if mask & SECRET_CLASSES != 0 {
+        for word in HINTS { words.push(word.clone()) }
+        for word in NAMES { words.push(word.clone()) }
+        words.push(" -a ".clone())
+        words.push(" -p ".clone())
+    }
+    if mask & ~SECRET_CLASSES != 0 {
+        for word in BIRTH_LABELS { words.push(word.clone()) }
+        for word in SSN_LABELS { words.push(word.clone()) }
+        for word in PHONE_LABELS { words.push(word.clone()) }
+        for word in PERSONAL_CUES { words.push(word.clone()) }
+    }
+    words
+}
+
+@derive(Copy)
+priv struct Window { from: u64, to: u64 }
+
+/// A value whose class the network decides. "share" is the part of its bytes, as 1/share, that must agree.
+@derive(Copy)
+priv struct Suspect { from: u64, to: u64, mask: u32, share: u64 }
+
+/// What the network has to look at: values that it has to judge, and windows with their context.
+priv struct Work { values: Vec<Suspect>, windows: Vec<Window> }
+
+priv fn Work.add(mut w: Work, line: Window, from: u64, to: u64) {
+    let start = line.from
+    let end = line.to
+    if line.to - line.from > LONG_LINE {
+        if from > line.from + CONTEXT { start = from - CONTEXT }
+        end = std.num.min(line.to, to + CONTEXT)
+    }
+    let last = w.windows.len()
+    if last > 0 && w.windows[last - 1].to >= start && w.windows[last - 1].from >= line.from && end - w.windows[last - 1].from <= MAX_WINDOW {
+        w.windows[last - 1].to = std.num.max(end, w.windows[last - 1].to)
+    } else {
+        w.windows.push(Window { from: start, to: std.num.min(end, start + MAX_WINDOW) })
+    }
+}
+
+/// Finds the values and windows of the line t[at.from..at.to].
+priv fn Work.add_line(mut w: Work, t: [u8], at: Window, kinds: [u8; 256], mask: u32) {
+    let personal = mask & ~SECRET_CLASSES
+    let line = t[at.from..at.to]
+    let i: u64 = 0
+    let named = NONE
+    let hinted = NONE
+    let is_flag = false
+    while i < line.len() {
+        if kinds[line[i].to_u64()] == 0 {
+            i += 1
+            continue
+        }
+        let from = i
+        let held: u8 = 0
+        while i < line.len() {
+            let kind = kinds[line[i].to_u64()]
+            if kind == 0 { break }
+            held |= kind
+            i += 1
+        }
+        let run = line[from..i]
+        if mask & SECRET_CLASSES != 0 {
+            let to = NONE
+            let is_named = named != NONE && from - named <= NAME_REACH && line[from - 1] != '('
+            if is_named || held & DIGIT != 0 || (held & UPPER != 0 && run.len() >= 20) {
+                if is_named {
+                    let end = find_value_end(line, from)
+                    let v = line[from..end]
+                    let is_quoted = from > 0 && is_quote(line[from - 1])
+                    let is_made = !is_flag && v.len() >= 8 && v.len() <= MOST_RANDOM && is_random(v) && (is_mixed(v) || is_hex_id(v))
+                    if !has_at(v, 0, "REDACTED") && !is_ulid(v) && (is_made || is_chosen_value(v, is_flag, is_quoted)) { to = end }
+                }
+                if to == NONE && hinted != NONE && from - hinted <= CUE_REACH && is_random_value(run, LEAST_RANDOM) && !(from >= 3 && has_at(line, from - 3, "h1:")) { to = i }
+            }
+            if to != NONE {
+                w.values.push(Suspect { from: at.from + from, to: at.from + to, mask: mask & SECRET_CLASSES, share: 4 })
+                w.add(at, at.from + from, at.from + to)
+                i = std.num.max(i, to)
+                named = NONE
+            }
+        }
+        if run.len() == 2 && run[0] == '-' && (run[1] | 32 == 'p' || run[1] == 'a') && i < line.len() && line[i] == ' ' && (from == 0 || line[from - 1] == ' ') {
+            named = i
+            is_flag = true
+        } else if run.len() >= 3 && can_end_word(run[run.len() - 1]) && !is_result(line, from, i) {
+            if ends_with_any_case(run, "public_key") || ends_with_any_case(run, "publickey") || ends_with_any_case(run, "public-key") {
+                hinted = NONE
+            } else if ends_with_word(run, NAMES) {
+                named = i
+                hinted = i
+                is_flag = false
+            } else if ends_with_word(run, HINTS) {
+                hinted = i
+            }
+        }
+        if personal != 0 {
+            let digits: u64 = 0
+            if held & DIGIT != 0 {
+                for c in run {
+                    if is_digit(c) { digits += 1 }
+                }
+            }
+            let is_number = held & (LOWER | UPPER | AT_SIGN) == 0 && (digits == 8 && is_date(run) || digits >= 9 && digits <= 19)
+            if is_number { w.values.push(Suspect { from: at.from + from, to: at.from + i, mask: mask & ~SECRET_CLASSES, share: 10 }) }
+            if is_number || (mask >> 10 & 1 == 1 && has_word(run, PERSONAL_CUES)) { w.add(at, at.from + from, at.from + i) }
+        }
+    }
+}
+
+/// Whether the run is a date such as 1990-01-31 or 01/31/1990.
+priv fn is_date(run: [u8]) -> bool { run.len() == 10 && ((run[4] == '-' && run[7] == '-') || (run[2] == '/' && run[5] == '/')) }
+
+/// Whether t[from..to], which the network took for personal data, has the shape and the label of that
+/// class. Bare numbers and dates are everywhere, so they need a word that says what they are.
+priv fn is_plausible(t: [u8], from: u64, to: u64, class: u64) -> bool {
+    if (SECRET_CLASSES >> class.to_u32()) & 1 == 1 { return true }
+    let v = t[from..to]
+    let digits: u64 = 0
+    let letters: u64 = 0
+    for c in v {
+        if is_digit(c) { digits += 1 }
+        if is_letter(c) { letters += 1 }
+    }
+    let labeled = t[if from > LABEL_REACH { from - LABEL_REACH } else { 0 }..to]
+    if class == SSN { return digits == 9 && letters == 0 && !contains(v, ".") && has_word(labeled, SSN_LABELS) }
+    if class == PHONE { return digits >= 10 && digits <= 15 && letters == 0 && !contains(v, ".") && has_word(labeled, PHONE_LABELS) }
+    if is_date(v) { return has_word(labeled, BIRTH_LABELS) }
+    for c in v {
+        if c == '{' || c == '(' || c == '=' || c == ';' { return false }
+    }
+    digits > 1 && has_word(labeled, PERSONAL_CUES)
+}
+
+/// Whether the word can be the number of a house, such as "742" or "12B".
+priv fn is_house_number(word: [u8]) -> bool {
+    let digits = count_digits(word, 0, NONE)
+    digits > 0 && word.len() <= 6 && (digits == word.len() || (digits + 1 == word.len() && is_letter(word[digits])))
+}
+
+/// Moves the start of an address back to its house number, over the words of the street before it.
+priv fn find_house_number(t: [u8], least: u64, from: u64) -> u64 {
+    let start = from
+    let edge = from
+    for _ in 0..6u64 {
+        if edge < least + 3 || t[edge - 1] != ' ' { return start }
+        let end = if t[edge - 2] == ',' { edge - 2 } else { edge - 1 }
+        let word = end
+        while word > least && is_alnum(t[word - 1]) { word -= 1 }
+        if word == end || !starts_number(t, word) { return start }
+        if is_house_number(t[word..end]) { start = word } else if !is_upper(t[word]) { return start }
+        edge = word
+    }
+    start
+}
+
+/// Moves the end of an address over the state and the ZIP code after it, as in "Salem, OR 97477".
+priv fn find_zip_end(t: [u8], to: u64) -> u64 {
+    let i = to
+    while i < t.len() && i < to + 2 && (t[i] == ' ' || t[i] == ',') { i += 1 }
+    if i + 3 < t.len() && is_upper(t[i]) && is_upper(t[i + 1]) && t[i + 2] == ' ' { i += 3 }
+    if i > to && count_digits(t, i, 6) == 5 && ends_number(t, i + 5) { i + 5 } else { to }
+}
+
+priv fn is_gap(t: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !is_blank(t[i]) && t[i] != ',' { return false }
+    }
+    to <= from + 2
+}
+
+/// Adds a span of personal data as whole words. The network can leave a gap inside a word, so two
+/// spans that touch once they are whole become one.
+priv fn add_personal(t: [u8], window: Window, span: Span, mut spans: Vec<Span>) {
+    let from = window.from + span.from
+    let to = window.from + span.to
+    while from > window.from && is_alnum(t[from]) && is_alnum(t[from - 1]) { from -= 1 }
+    while to < window.to && is_alnum(t[to]) && is_alnum(t[to - 1]) { to += 1 }
+    while from < to && !is_alnum(t[from]) { from += 1 }
+    while from < to && !is_alnum(t[to - 1]) { to -= 1 }
+    if from == to { return }
+    if span.class == PERSONAL {
+        from = find_house_number(t, window.from, from)
+        to = find_zip_end(t, to)
+    }
+    let last = spans.len()
+    if last > 0 && spans[last - 1].class == span.class && is_gap(t, spans[last - 1].to, from) {
+        spans[last - 1].to = std.num.max(to, spans[last - 1].to)
+        spans[last - 1].from = std.num.min(from, spans[last - 1].from)
+    } else {
+        spans.push(Span { from: from, to: to, class: span.class })
+    }
+}
+
+/// Whether the range touches a [REDACTED:LABEL] that a rule wrote. The rule wins.
+priv fn is_in_mark(t: [u8], from: u64, to: u64) -> bool {
+    let at = find(t, if from > 60 { from - 60 } else { 0 }, "[REDACTED:")
+    while at < to {
+        let end = std.bytes.find_byte(t, at, t.len(), ']')
+        if end >= from { return true }
+        at = find(t, at + 1, "[REDACTED:")
+    }
+    false
+}
+
+/// The class that enough of the value belongs to, or 0. "start" is where the scored text starts.
+priv fn Model.judge(m: Model, value: Suspect, start: u64, threshold: Option<f32>) -> u64 {
+    let size = value.to - value.from
+    let at = value.from - start
+    let votes: [u64; 11] = [0; 11]
+    let total: u64 = 0
+    for i in at..at + size {
+        let class = m.pick_class(i, value.mask, threshold)
+        if class != 0 {
+            votes[class] += 1
+            total += 1
+        }
+    }
+    if total * value.share < size { return 0 }
+    let best: u64 = 0
+    for c in 1..CLASSES {
+        if votes[c] > votes[best] { best = c }
+    }
+    best
+}
+
+/// Hides what the network finds and the rules left. Secrets are whole values that a scan of the text
+/// picked, and the network only judges them. Personal data has no such shape, so the network says
+/// where it is.
+pub fn Neural.hide(mut n: Neural, t: [u8], categories: u32, mut s: Sink) {
+    let mask = read_mask(categories)
+    if mask == 0 { return }
+    let kinds: Option<[u8; 256]> = .None
+    let work = Work { values: [], windows: [] }
+    if n.words is .None { n.words = .Some(WordScan.new(list_words(mask))) }
+    if n.words is .Some(words) {
+        let from: u64 = 0
+        let at = words.find(t, 0)
+        while at < t.len() {
+            let word_end = if at == 0 || t[at] == ' ' || starts_word(t, at) { words.match_at(t, at) } else { NONE }
+            if word_end != NONE && (word_end == t.len() || t[at] == ' ' || !(if mask & ~SECRET_CLASSES != 0 { is_lower(t[word_end]) } else { is_name(t[word_end]) || is_result(t, at, word_end) })) {
+                while at > from && t[at - 1] != '\n' { at -= 1 }
+                let end = std.bytes.find_byte(t, word_end, t.len(), '\n')
+                if kinds is .None { kinds = .Some(build_kinds()) }
+                if kinds is .Some(table) { work.add_line(t, Window { from: at, to: end }, table, mask) }
+                from = end
+                at = end
+            }
+            at = words.find(t, at + 1)
+        }
+    }
+    if work.windows.len() == 0 { return }
+    if n.model is .None { n.model = try { .Some(Model.parse(if n.file.len() > 0 { n.file.view_of() } else { WEIGHTS[..] })?) } catch { BadModel { .. } => .None } }
+    let model: Option<Model> = .None
+    std.mem.swap(mut n.model, mut model)
+    let .Some(m) = move model else { return }
+    let next: u64 = 0
+    for window in work.windows {
+        let part = t[window.from..window.to]
+        m.score(part)
+        let found: Vec<Span> = []
+        while next < work.values.len() && work.values[next].from < window.to {
+            let value = work.values[next]
+            next += 1
+            if value.to > window.to { continue }
+            let class = m.judge(value, window.from, n.threshold)
+            if class != 0 && is_plausible(t, value.from, value.to, class) { found.push(Span { from: value.from, to: value.to, class: class }) }
+        }
+        if mask & ~SECRET_CLASSES != 0 {
+            let spans: Vec<Span> = []
+            for span in m.list_spans(part, mask & ~SECRET_CLASSES, n.threshold) { add_personal(t, window, span, mut spans) }
+            for span in spans {
+                if is_plausible(t, span.from, span.to, span.class) { found.push(Span { from: span.from, to: span.to, class: span.class }) }
+            }
+            found.sort_by { a, b => a.from.cmp(b.from) }
+        }
+        for span in found {
+            if span.from >= s.copied && !is_in_mark(t, span.from, span.to) { s.hide(t, span.from, span.to, CLASS_LABELS[span.class]) }
+        }
+    }
+    n.model = .Some(move m)
+}

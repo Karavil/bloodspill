@@ -1,0 +1,303 @@
+namespace bloodspill
+
+/// A byte-level convolutional network from a BSML version 1 file. The header gives every size.
+/// Weights become f32 at load, and each layer keeps the weights of one input together, because
+/// most inputs are 0 after ReLU6 and their weights can then be skipped.
+pub struct Model {
+    width: u64
+    wide: u64
+    kernel: u64
+    thresholds: [f32; 11]
+    least: [u8; 11]
+    embedding: Vec<f32>
+    blocks: Vec<Block>
+    head: Dense
+    state: Vec<f32>
+    next: Vec<f32>
+    margins: Vec<f32>
+}
+
+/// A layer from "inputs" values to "stride" values. The stride is the output count rounded up to 8.
+priv struct Dense { stride: u64, bias: Vec<f32>, weights: Vec<f32> }
+
+priv struct Block { dilation: u64, near_bias: Vec<f32>, near: Vec<f32>, widen: Dense, narrow: Dense }
+
+pub struct BadModel { reason: str }
+
+pub const CLASSES: u64 = 11
+const HEADER: u64 = 128
+const MAX_WIDTH: u64 = 64
+const MAX_WIDE: u64 = 256
+const CEILING: f32 = 6.0
+
+@derive(Copy)
+priv struct Active { count: u64, index: [u32; 256], value: [f32; 256] }
+
+priv struct ModelReader { at: u64 }
+
+priv fn round_up(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+priv fn read_u32(file: [u8], at: u64) -> u64 { std.bytes.load_u32_le(file, at).to_u64() }
+
+pub fn read_f32(file: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(file, at)) }
+
+priv fn read_floats(file: [u8], mut at: u64, count: u64) -> Vec<f32> {
+    let values: Vec<f32> = Vec.filled(round_up(count), 0.0)
+    for i in 0..count { values[i] = read_f32(file, at + i * 4) }
+    at += count * 4
+    values
+}
+
+@inline
+priv fn read_weight(file: [u8], at: u64) -> f32 {
+    let value = file[at].to_f32()
+    if value > 127.0 { value - 256.0 } else { value }
+}
+
+/// Reads [output][input] weights with one scale per output.
+priv fn read_dense(file: [u8], mut at: u64, outputs: u64, inputs: u64) -> Dense {
+    let scale = read_floats(file, mut at, outputs)
+    let bias = read_floats(file, mut at, outputs)
+    let stride = round_up(outputs)
+    let weights: Vec<f32> = Vec.filled(stride * round_up(inputs), 0.0)
+    for o in 0..outputs {
+        for i in 0..inputs { weights[i * stride + o] = read_weight(file, at + o * inputs + i) * scale[o] }
+    }
+    at += outputs * inputs
+    Dense { stride: stride, bias: move bias, weights: move weights }
+}
+
+/// Checks the header and the length without unpacking the weights.
+pub fn check_model(file: [u8]) fails { BadModel } {
+    if file.len() < HEADER || !has_at(file, 0, "BSML") { fail BadModel { reason: "it is not a BSML file" } }
+    if read_u32(file, 4) != 1 || read_u32(file, 28) != 0 { fail BadModel { reason: "it needs a newer version of bloodspill" } }
+    let width = read_u32(file, 8)
+    let wide = read_u32(file, 12)
+    let count = read_u32(file, 16)
+    let kernel = read_u32(file, 20)
+    let known = width > 0 && width <= MAX_WIDTH && wide > 0 && wide <= MAX_WIDE && count > 0 && count <= 5 && kernel % 2 == 1 && kernel <= 15
+    if !known || read_u32(file, 24) != CLASSES { fail BadModel { reason: "its header has a size that is not supported" } }
+    let block = 16 * width + kernel * width + 8 * wide + 2 * wide * width
+    if file.len() != HEADER + 260 * width + count * block + 8 * CLASSES + CLASSES * width { fail BadModel { reason: "its length does not match its header" } }
+    for b in 0..count {
+        let dilation = read_u32(file, 32 + b * 4)
+        if dilation == 0 || dilation > 1024 { fail BadModel { reason: "its header has a dilation that is not supported" } }
+    }
+}
+
+pub fn Model.parse(file: [u8]) -> Model fails { BadModel } {
+    check_model(file)?
+    let width = read_u32(file, 8)
+    let wide = read_u32(file, 12)
+    let count = read_u32(file, 16)
+    let kernel = read_u32(file, 20)
+    let stride = round_up(width)
+    let thresholds: [f32; 11] = [0.0; 11]
+    let least: [u8; 11] = [0; 11]
+    for c in 0..CLASSES {
+        thresholds[c] = read_f32(file, 52 + c * 4)
+        least[c] = file[96 + c]
+    }
+    let at = HEADER
+    let scale = read_floats(file, mut at, width)
+    let embedding: Vec<f32> = Vec.filled(256 * stride, 0.0)
+    for b in 0..256u64 {
+        for d in 0..width { embedding[b * stride + d] = read_weight(file, at + b * width + d) * scale[d] }
+    }
+    at += 256 * width
+    let blocks: Vec<Block> = []
+    for b in 0..count {
+        let near_scale = read_floats(file, mut at, width)
+        let near_bias = read_floats(file, mut at, width)
+        let near: Vec<f32> = Vec.filled(kernel * stride, 0.0)
+        for d in 0..width {
+            for k in 0..kernel { near[k * stride + d] = read_weight(file, at + d * kernel + k) * near_scale[d] }
+        }
+        at += width * kernel
+        let widen = read_dense(file, mut at, wide, width)
+        let narrow = read_dense(file, mut at, width, wide)
+        blocks.push(Block { dilation: read_u32(file, 32 + b * 4), near_bias: move near_bias, near: move near, widen: move widen, narrow: move narrow })
+    }
+    let head = read_dense(file, mut at, CLASSES, width)
+    Model {
+        width: stride
+        wide: round_up(wide)
+        kernel: kernel
+        thresholds: thresholds
+        least: least
+        embedding: move embedding
+        blocks: move blocks
+        head: move head
+        state: []
+        next: []
+        margins: []
+    }
+}
+
+/// Clamps values to 0..6 and lists the ones that are not 0.
+@inline
+priv fn activate(values: [f32], mut a: Active) {
+    let count: u64 = 0
+    for i in 0..values.len() {
+        let v = values[i]
+        a.index[count] = i.to_u32()
+        a.value[count] = if v > CEILING { CEILING } else { v }
+        if v > 0.0 { count += 1 }
+    }
+    a.count = count
+}
+
+/// out = base + bias + weights * active inputs, for the 8 outputs from "o" on.
+@inline(always)
+priv fn apply_eight(layer: Dense, a: Active, base: [f32], mut out: [f32], o: u64) {
+    let weights = layer.weights.view_of()
+    let bias = layer.bias.view_of()
+    let s0 = std.simd.f32x4.add(std.simd.f32x4.load_slice(bias, o), std.simd.f32x4.load_slice(base, o))
+    let s1 = std.simd.f32x4.add(std.simd.f32x4.load_slice(bias, o + 4), std.simd.f32x4.load_slice(base, o + 4))
+    for i in 0..a.count {
+        let row = weights[a.index[i].to_u64() * layer.stride + o..][..8]
+        let v = std.simd.f32x4.splat(a.value[i])
+        s0 = std.simd.f32x4.add(s0, std.simd.f32x4.mul(v, std.simd.f32x4.load_slice(row, 0)))
+        s1 = std.simd.f32x4.add(s1, std.simd.f32x4.mul(v, std.simd.f32x4.load_slice(row, 4)))
+    }
+    std.simd.f32x4.store_slice(s0, mut out, o)
+    std.simd.f32x4.store_slice(s1, mut out, o + 4)
+}
+
+/// The same for 16 outputs. Four sums at a time keep the processor from waiting for each addition.
+@inline(always)
+priv fn apply_sixteen(layer: Dense, a: Active, base: [f32], mut out: [f32], o: u64) {
+    let weights = layer.weights.view_of()
+    let bias = layer.bias.view_of()
+    let s0 = std.simd.f32x4.add(std.simd.f32x4.load_slice(bias, o), std.simd.f32x4.load_slice(base, o))
+    let s1 = std.simd.f32x4.add(std.simd.f32x4.load_slice(bias, o + 4), std.simd.f32x4.load_slice(base, o + 4))
+    let s2 = std.simd.f32x4.add(std.simd.f32x4.load_slice(bias, o + 8), std.simd.f32x4.load_slice(base, o + 8))
+    let s3 = std.simd.f32x4.add(std.simd.f32x4.load_slice(bias, o + 12), std.simd.f32x4.load_slice(base, o + 12))
+    for i in 0..a.count {
+        let row = weights[a.index[i].to_u64() * layer.stride + o..][..16]
+        let v = std.simd.f32x4.splat(a.value[i])
+        s0 = std.simd.f32x4.add(s0, std.simd.f32x4.mul(v, std.simd.f32x4.load_slice(row, 0)))
+        s1 = std.simd.f32x4.add(s1, std.simd.f32x4.mul(v, std.simd.f32x4.load_slice(row, 4)))
+        s2 = std.simd.f32x4.add(s2, std.simd.f32x4.mul(v, std.simd.f32x4.load_slice(row, 8)))
+        s3 = std.simd.f32x4.add(s3, std.simd.f32x4.mul(v, std.simd.f32x4.load_slice(row, 12)))
+    }
+    std.simd.f32x4.store_slice(s0, mut out, o)
+    std.simd.f32x4.store_slice(s1, mut out, o + 4)
+    std.simd.f32x4.store_slice(s2, mut out, o + 8)
+    std.simd.f32x4.store_slice(s3, mut out, o + 12)
+}
+
+priv fn apply_dense(layer: Dense, a: Active, base: [f32], mut out: [f32]) {
+    let o: u64 = 0
+    while o + 16 <= layer.stride {
+        apply_sixteen(layer, a, base, mut out, o)
+        o += 16
+    }
+    if o < layer.stride { apply_eight(layer, a, base, mut out, o) }
+}
+
+/// The convolution of each channel with itself at "kernel" places around "t".
+@inline
+priv fn apply_near(block: Block, state: [f32], width: u64, kernel: u64, length: u64, t: u64, mut out: [f32]) {
+    let half = kernel / 2
+    let bias = block.near_bias.view_of()
+    let weights = block.near.view_of()
+    let d: u64 = 0
+    while d < width {
+        let sum = std.simd.f32x4.load_slice(bias, d)
+        for k in 0..kernel {
+            let place = t + k * block.dilation
+            let before = half * block.dilation
+            if place >= before && place - before < length {
+                let x = std.simd.f32x4.load_slice(state, (place - before) * width + d)
+                sum = std.simd.f32x4.add(sum, std.simd.f32x4.mul(x, std.simd.f32x4.load_slice(weights, k * width + d)))
+            }
+        }
+        std.simd.f32x4.store_slice(sum, mut out, d)
+        d += 4
+    }
+}
+
+/// Runs the network over "t". m.margins then holds, for each byte and class, how far the class is
+/// above class 0, which means "keep".
+pub fn Model.score(mut m: Model, t: [u8]) {
+    let width = m.width
+    let length = t.len()
+    while m.state.len() < length * width {
+        m.state.push(0.0)
+        m.next.push(0.0)
+    }
+    while m.margins.len() < length * CLASSES { m.margins.push(0.0) }
+    for i in 0..length {
+        let from = t[i].to_u64() * width
+        for d in 0..width { m.state[i * width + d] = m.embedding[from + d] }
+    }
+    let zero: [f32; 256] = [0.0; 256]
+    let wide: [f32; 256] = [0.0; 256]
+    let near: [f32; 64] = [0.0; 64]
+    let active = Active { count: 0, index: [0; 256], value: [0.0; 256] }
+    for b in 0..m.blocks.len() {
+        for i in 0..length {
+            let from = i * width
+            apply_near(m.blocks[b], m.state, width, m.kernel, length, i, mut near)
+            activate(near[..width], mut active)
+            apply_dense(m.blocks[b].widen, active, zero, mut wide)
+            activate(wide[..m.wide], mut active)
+            apply_dense(m.blocks[b].narrow, active, m.state.view_of()[from..from + width], mut m.next.items.slice_mut(from, from + width))
+        }
+        std.mem.swap(mut m.state, mut m.next)
+    }
+    let logits: [f32; 16] = [0.0; 16]
+    for i in 0..length {
+        for d in 0..width {
+            active.index[d] = d.to_u32()
+            active.value[d] = m.state[i * width + d]
+        }
+        active.count = width
+        apply_dense(m.head, active, zero, mut logits)
+        for c in 0..CLASSES { m.margins[i * CLASSES + c] = logits[c] - logits[0] }
+    }
+}
+
+pub struct Span { from: u64, to: u64, class: u64 }
+
+priv fn joins_span(c: u8) -> bool { c == '\'' || c == '-' || c == '.' || c == '_' || c == '+' || c == '/' || c == '=' }
+
+/// The class of "mask" with the largest margin above its threshold at byte "i", or 0.
+pub fn Model.pick_class(m: Model, i: u64, mask: u32, threshold: Option<f32>) -> u64 {
+    let best: u64 = 0
+    let most: f32 = 0.0
+    for c in 1..CLASSES {
+        let margin = m.margins[i * CLASSES + c] - (threshold ?? m.thresholds[c])
+        if (mask >> c.to_u32()) & 1 == 1 && margin >= most && (best == 0 || margin > most) {
+            best = c
+            most = margin
+        }
+    }
+    best
+}
+
+/// The spans that the last score of "t" found in the classes of "mask". A byte belongs to the
+/// class with the largest margin above its threshold.
+pub fn Model.list_spans(m: Model, t: [u8], mask: u32, threshold: Option<f32>) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let open = Span { from: 0, to: 0, class: 0 }
+    for i in 0..t.len() {
+        let best = m.pick_class(i, mask, threshold)
+        if best != 0 {
+            let bridges = i == open.to + 1 && open.to > 0 && joins_span(t[i - 1])
+            if best == open.class && (i == open.to || bridges) {
+                open.to = i + 1
+            } else {
+                m.push_span(open, mut spans)
+                open = Span { from: i, to: i + 1, class: best }
+            }
+        }
+    }
+    m.push_span(open, mut spans)
+    spans
+}
+
+priv fn Model.push_span(m: Model, s: Span, mut spans: Vec<Span>) {
+    if s.class != 0 && s.to - s.from >= m.least[s.class].to_u64() { spans.push(Span { from: s.from, to: s.to, class: s.class }) }
+}

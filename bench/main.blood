@@ -1,0 +1,64 @@
+/// Times the redactor in process: bloodspill_bench rules|network|both FILE
+namespace bloodspill_bench
+
+const CHUNK: u64 = 65536
+
+priv struct Bench { redactor: bloodspill.Redactor, network: Option<bloodspill.Neural>, categories: u32 }
+
+priv fn Bench.new(mode: str) -> Bench {
+    let settings = bloodspill.Settings.new()
+    let categories = settings.categories
+    let known = bloodspill.KnownSecrets.new()
+    known.index()
+    let b = Bench { redactor: bloodspill.Redactor.new(move settings, move known), network: .None, categories: categories }
+    let network = bloodspill.Neural.new(std.bytes.Bytes.new(), .None)
+    if mode == "both" { b.redactor.neural = .Some(move network) } else if mode == "network" { b.network = .Some(move network) }
+    b
+}
+
+priv fn Bench.run(mut b: Bench, t: [u8]) {
+    let network: Option<bloodspill.Neural> = .None
+    std.mem.swap(mut b.network, mut network)
+    if move network is .Some(n) {
+        let network = move n
+        network.hide(t, b.categories, mut b.redactor.sink)
+        b.redactor.sink.out.clear()
+        b.redactor.sink.copied = 0
+        b.redactor.sink.changed = false
+        b.network = .Some(move network)
+    } else {
+        b.redactor.redact(t)
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let arguments = std.os.args_bytes()
+    let mode = arguments[0].to_str() ?? ""
+    let path = arguments[1].to_str() ?? ""
+    let file = std.sys.Fs.read_regular_bounded(path, 268435456)?
+    let b = Bench.new(mode)
+    let started = std.perf.now_ns()
+    let at: u64 = 0
+    while at < file.len() {
+        let end = std.num.min(at + CHUNK, file.len())
+        while end < file.len() && file.byte(end - 1) != '\n' { end += 1 }
+        b.run(file.view_range(at, end))
+        at = end
+    }
+    let whole = std.perf.now_ns() - started
+    let times: Vec<u64> = []
+    at = 0
+    while at < file.len() && times.len() < 200000 {
+        let end = std.bytes.find_byte(file.view_of(), at, file.len(), '\n')
+        let line = file.view_range(at, end)
+        let from = std.perf.now_ns()
+        b.run(line)
+        times.push(std.perf.now_ns() - from)
+        at = end + 1
+    }
+    times.sort()
+    let p50 = times[times.len() / 2]
+    let p99 = times[times.len() * 99 / 100]
+    let size = file.len()
+    std.sys.Stdio.write_out("{\"bytes\":$size,\"ns\":$whole,\"p50\":$p50,\"p99\":$p99}")?
+}

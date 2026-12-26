@@ -1,0 +1,132 @@
+namespace bloodspill
+
+const CHUNK: u64 = 65536
+const IDLE_MS: u64 = 1000
+const IDLE_AFTER_EXIT_MS: u64 = 300
+const FOREVER: u64 = 18446744073709551615
+const HELD_MESSAGE: str = "\nThe command exited, but a process it started still held its output open, so its later output was not captured. Send the output of a long-running process to a file.\n"
+
+/// Moves one stream from the file "from" to the file "to" and redacts it on the way.
+pub struct Relay { from: i32, to: i32, stream: Stream, idle_at: u64 }
+
+pub fn Relay.new(from: i32, to: i32) -> Relay { Relay { from: from, to: to, stream: Stream.new(), idle_at: FOREVER } }
+
+/// The process whose output is relayed. "exit" becomes readable when it exits. A process that it
+/// started can keep the output open, but not for longer than "held_ms".
+pub struct Source {
+    exit: i32 = -1
+    held_ms: u64 = 1000
+    signals: i32 = -1
+    pid: i32 = -1
+    opened: i32 = -1
+    own_ends: Vec<i32> = []
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+pub fn Relay.stop(mut relay: Relay) needs { System } {
+    let _ = System.close(relay.from)
+    relay.from = -1
+    relay.idle_at = FOREVER
+}
+
+pub fn Relay.flush(mut relay: Relay, mut r: Redactor) needs { System } {
+    let out = std.bytes.Bytes.new()
+    relay.stream.finish(mut r, mut out)
+    let _ = write_all(relay.to, out)
+}
+
+/// Reads one chunk and writes what can go out. At the end of the stream the rest goes out too.
+pub fn Relay.move_chunk(mut relay: Relay, mut r: Redactor, mut chunk: Vec<u8>, mut out: std.bytes.Bytes) needs { System } {
+    let size = read_some(relay.from, mut chunk.items.slice_mut(0, CHUNK))
+    if size == 0 {
+        relay.flush(mut r)
+        relay.stop()
+        return
+    }
+    out.clear()
+    relay.stream.push(chunk.view_of()[..size], mut r, mut out)
+    if !write_all(relay.to, out) { relay.stop() }
+}
+
+/// Runs the relays until every stream ends and the source, if there is one to wait for, exits.
+pub fn run_relays(mut relays: Vec<Relay>, move source: Source, mut r: Redactor) needs { System, std.sys.Clock } {
+    let chunk: Vec<u8> = Vec.filled(CHUNK, 0)
+    let out = std.bytes.Bytes.new()
+    let ends_at = FOREVER
+    loop {
+        let files: Vec<std.os.PollFd> = []
+        let is_open = false
+        let wake_at = ends_at
+        for relay in relays {
+            files.push(std.os.PollFd { fd: relay.from, events: std.os.POLLIN, revents: 0 })
+            if relay.from >= 0 { is_open = true }
+            wake_at = std.num.min(wake_at, relay.idle_at)
+        }
+        if !is_open && (source.pid < 0 || source.exit < 0) { return }
+        for fd in [source.exit, source.signals, source.opened] { files.push(std.os.PollFd { fd: fd, events: std.os.POLLIN, revents: 0 }) }
+        let timeout: i32 = -1
+        if wake_at != FOREVER {
+            let now = now_ms()
+            timeout = if wake_at > now { (wake_at - now).to_i32() } else { 0 }
+        }
+        files = poll_files(move files, timeout)
+        let count = relays.len()
+        let has_exited = ends_at != FOREVER
+        for i in 0..count {
+            if relays[i].from >= 0 && files[i].revents != 0 {
+                relays[i].move_chunk(mut r, mut chunk, mut out)
+                if relays[i].from >= 0 { relays[i].idle_at = now_ms() + (if has_exited { IDLE_AFTER_EXIT_MS } else { IDLE_MS }) }
+            }
+        }
+        if source.opened >= 0 && (files[count].revents != 0 || files[count + 2].revents != 0) {
+            for fd in source.own_ends { let _ = System.close(fd) }
+            source.opened = -1
+        }
+        if files[count + 1].revents != 0 { forward_signal(source.signals, source.pid) }
+        if source.exit >= 0 && files[count].revents != 0 {
+            let _ = System.close(source.exit)
+            source.exit = -1
+            let now = now_ms()
+            ends_at = now + source.held_ms
+            for i in 0..count {
+                if relays[i].from >= 0 { relays[i].idle_at = now + IDLE_AFTER_EXIT_MS }
+            }
+        }
+        if wake_at == FOREVER { continue }
+        let now = now_ms()
+        for i in 0..count {
+            if relays[i].from >= 0 && relays[i].idle_at <= now {
+                relays[i].idle_at = FOREVER
+                if has_exited {
+                    relays[i].flush(mut r)
+                } else {
+                    out.clear()
+                    relays[i].stream.release_idle(mut r, mut out)
+                    let _ = write_all(relays[i].to, out)
+                }
+            }
+        }
+        if ends_at <= now {
+            let was_open = false
+            for i in 0..count {
+                if relays[i].from >= 0 {
+                    was_open = true
+                    relays[i].flush(mut r)
+                    relays[i].stop()
+                }
+            }
+            if was_open { let _ = write_all(relays[count - 1].to, HELD_MESSAGE) }
+            return
+        }
+    }
+}
+
+const FROM_KERNEL: u32 = 128
+
+/// Passes a signal on. One that a terminal sent has reached the whole process group already.
+priv fn forward_signal(signals: i32, pid: i32) needs { System } {
+    let info: [u8; 128] = [0; 128]
+    if read_some(signals, mut info) < 128 { return }
+    if std.bytes.load_u32_le(info, 8) != FROM_KERNEL { let _ = System.kill(pid, std.bytes.load_u32_le(info, 0).to_i32()) }
+}

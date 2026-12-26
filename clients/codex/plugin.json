@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "bloodspill",
+  "version": "0.2.0",
+  "description": "Redacts secrets, and optionally personal data, from tool output before the model reads it.",
+  "keywords": [
+    "security",
+    "secrets",
+    "pii",
+    "redaction"
+  ],
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "Bloodspill",
+        "shortDescription": "Redact secrets in tool output",
+        "category": "Security"
+      }
+    }
+  }
+}

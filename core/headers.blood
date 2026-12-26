@@ -1,0 +1,328 @@
+namespace bloodspill
+
+pub const AWS_ID_LABEL: str = "[REDACTED:AWS_ACCESS_KEY_ID]"
+const COOKIE_ATTRIBUTES: str = "path domain expires max-age samesite priority"
+
+@inline
+priv fn skip_space(t: [u8], from: u64, most: u64) -> u64 {
+    let i = from
+    while i < t.len() && i - from < most && is_space(t[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn skip_blank(t: [u8], from: u64) -> u64 {
+    let i = from
+    while i < t.len() && is_blank(t[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn skip_quote(t: [u8], at: u64) -> u64 { if at < t.len() && (t[at] == '"' || t[at] == '\'') { at + 1 } else { at } }
+
+/// Hides the unlabelled secret that AWS tools print within 60 bytes after an access key ID.
+pub fn hide_aws_secrets(t: [u8], mut s: Sink) {
+    let at = find(t, 0, AWS_ID_LABEL)
+    while at != NONE {
+        let next = at + 1
+        let from = at + AWS_ID_LABEL.len()
+        for k in from..=from + 60 {
+            if k >= t.len() { break }
+            let c = t[k]
+            if is_space(c) || c == '"' || c == '\'' || c == ',' || c == ':' || c == '=' {
+                let to = k + 1
+                while to < t.len() && to < k + 42 && is_base64(t[to]) { to += 1 }
+                if to == k + 41 && !(to < t.len() && t[to] == '=') {
+                    if is_random(t[k + 1..to]) { s.hide(t, k + 1, to, "AWS_SECRET_KEY") }
+                    next = to
+                    break
+                }
+            }
+            if c == '\n' { break }
+        }
+        at = find(t, next, AWS_ID_LABEL)
+    }
+}
+
+priv fn is_basic_credential(v: [u8], mut scratch: std.bytes.Bytes) -> bool {
+    decode_base64(v, mut scratch)
+    let colon = false
+    for c in scratch.view_of() {
+        if c < 32 || c > 126 { return false }
+        if c == ':' { colon = true }
+    }
+    colon
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_auth_scheme_at(t: [u8], at: u64, mut s: Sink, mut scratch: std.bytes.Bytes) -> u64 {
+    let next = at + 1
+    if (t[at] | 32) == 'b' && (at == 0 || !is_word(t[at - 1])) {
+        let is_basic = has_at_any_case(t, at, "basic")
+        if is_basic || has_at_any_case(t, at, "bearer") {
+            let space = at + if is_basic { 5 } else { 6 }
+            let from = skip_space(t, space, NONE)
+            let to = from
+            while to < t.len() && (is_name(t[to]) || t[to] == '.' || t[to] == '~' || t[to] == '+' || t[to] == '/') { to += 1 }
+            if from > space && to - from >= 8 {
+                let most = to + 2
+                while to < t.len() && t[to] == '=' && to < most { to += 1 }
+                let value = t[from..to]
+                if is_random(value) || (is_basic && is_basic_credential(value, mut scratch)) {
+                    s.hide(t, from, to, if is_basic { "BASIC_AUTH" } else { "BEARER_TOKEN" })
+                }
+                next = to
+            }
+        }
+    }
+    next
+}
+
+/// Hides the value after Bearer and Basic.
+pub fn hide_auth_schemes(t: [u8], mut s: Sink, mut scratch: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at + 6 < t.len() {
+        at = hide_auth_scheme_at(t, at, mut s, mut scratch)
+    }
+}
+
+priv fn hide_cookie_pairs(t: [u8], from: u64, to: u64, mut s: Sink) {
+    let i = from
+    while i < to {
+        if is_name(t[i]) || t[i] == '.' {
+            let name = i
+            while i < to && (is_name(t[i]) || t[i] == '.') { i += 1 }
+            if i < to && t[i] == '=' {
+                let value = i + 1
+                let end = value
+                while end < to && !is_space(t[end]) && t[end] != ';' && t[end] != ',' { end += 1 }
+                if end - value >= 8 {
+                    if !is_one_of_any_case(t[name..i], COOKIE_ATTRIBUTES) && is_random(t[value..end]) { s.hide(t, value, end, "COOKIE") }
+                    i = end
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_cookie_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    if (t[at] | 32) == 'c' && has_at_any_case(t, at, "cookie") && (at == 0 || !is_word(t[at - 1])) {
+        let colon = skip_space(t, skip_quote(t, at + 6), 4)
+        if colon < t.len() && t[colon] == ':' {
+            let from = skip_quote(t, skip_blank(t, colon + 1))
+            let to = from
+            while to < t.len() && t[to] != '\n' && t[to] != '"' && t[to] != '\'' { to += 1 }
+            if to > from {
+                hide_cookie_pairs(t, from, to, mut s)
+                next = to
+            }
+        }
+    }
+    next
+}
+
+/// Hides random cookie values in Cookie and Set-Cookie headers.
+pub fn hide_cookies(t: [u8], mut s: Sink) {
+    let at: u64 = 0
+    while at + 7 < t.len() {
+        at = hide_cookie_at(t, at, mut s)
+    }
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_signature_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    if t[at] == '?' || t[at] == '&' {
+        let end = match_word_any_case(t, at + 1, "x-amz-signature= x-amz-security-token= x-goog-signature= sig= signature=", false)
+        if end != NONE {
+            let to = end
+            while to < t.len() && (is_name(t[to]) || t[to] == '%' || t[to] == '+' || t[to] == '/' || t[to] == '=') { to += 1 }
+            if to - end >= 16 {
+                if is_random(t[end..to]) { s.hide(t, end, to, "URL_SIGNATURE") }
+                next = to
+            }
+        }
+    }
+    next
+}
+
+/// Hides the signature of a presigned URL.
+pub fn hide_signatures(t: [u8], mut s: Sink) {
+    let at: u64 = 0
+    while at + 4 < t.len() {
+        at = hide_signature_at(t, at, mut s)
+    }
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_webhook_path_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    let i = at + 7
+    while i < t.len() && i < at + 55 && (is_upper(t[i]) || is_digit(t[i]) || t[i] == '_') { i += 1 }
+    i = skip_space(t, skip_quote(t, i), 4)
+    if i < t.len() && (t[i] == ':' || t[i] == '=') {
+        i = skip_quote(t, skip_space(t, i + 1, 4))
+        let host = if has_at(t, i, "https://") { i + 8 } else if has_at(t, i, "http://") { i + 7 } else { NONE }
+        if host != NONE {
+            let slash = host
+            while slash < t.len() && !is_space(t[slash]) && t[slash] != '/' && t[slash] != '"' && t[slash] != '\'' { slash += 1 }
+            if slash > host && slash < t.len() && t[slash] == '/' {
+                let from = slash + 1
+                let to = from
+                while to < t.len() && !is_space(t[to]) && t[to] != '"' && t[to] != '\'' { to += 1 }
+                if to - from >= 12 {
+                    if has_random_piece(t[from..to]) { s.hide(t, from, to, "WEBHOOK_URL") }
+                    next = to
+                }
+            }
+        }
+    }
+    next
+}
+
+/// Hides the path of a URL in a variable whose name holds WEBHOOK.
+pub fn hide_webhook_paths(t: [u8], mut s: Sink) {
+    let at = find(t, 0, "WEBHOOK")
+    while at != NONE {
+        at = find(t, hide_webhook_path_at(t, at, mut s), "WEBHOOK")
+    }
+}
+
+priv fn has_random_piece(path: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..=path.len() {
+        if i == path.len() || path[i] == '/' || path[i] == '?' || path[i] == '&' || path[i] == '=' {
+            if is_random(path[from..i]) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_netrc_password_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    if at == 0 || !is_word(t[at - 1]) {
+        let name = skip_space(t, at + 5, NONE)
+        let name_end = name
+        while name_end < t.len() && !is_space(t[name_end]) { name_end += 1 }
+        let word = skip_space(t, name_end, NONE)
+        if name > at + 5 && name_end > name && word > name_end && has_at(t, word, "password") {
+            let from = skip_space(t, word + 8, NONE)
+            let to = from
+            while to < t.len() && !is_space(t[to]) { to += 1 }
+            if from > word + 8 && to > from {
+                if !is_placeholder(t[from..to]) { s.hide(t, from, to, "PASSWORD") }
+                next = to
+            }
+        }
+    }
+    next
+}
+
+/// Hides the password in a .netrc line: "login NAME password VALUE".
+pub fn hide_netrc_passwords(t: [u8], mut s: Sink) {
+    let at = find(t, 0, "login")
+    while at != NONE {
+        at = find(t, hide_netrc_password_at(t, at, mut s), "login")
+    }
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_curl_password_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    if (at == 0 || !is_word(t[at - 1])) && !(at + 4 < t.len() && is_word(t[at + 4])) {
+        let k = at + 4
+        while k < t.len() && k <= at + 2004 {
+            if is_space(t[k]) && k + 1 < t.len() && t[k + 1] == '-' {
+                let from = find_curl_password(t, k + 1)
+                if from != NONE {
+                    let to = from
+                    while to < t.len() && !is_space(t[to]) && t[to] != '"' && t[to] != '\'' { to += 1 }
+                    if to > from {
+                        if !is_placeholder(t[from..to]) { s.hide(t, from, to, "PASSWORD") }
+                        next = to
+                        break
+                    }
+                }
+            }
+            if t[k] == '\n' { break }
+            k += 1
+        }
+    }
+    next
+}
+
+/// Hides the password in "curl -u NAME:VALUE".
+pub fn hide_curl_passwords(t: [u8], mut s: Sink) {
+    let at = find(t, 0, "curl")
+    while at != NONE {
+        at = find(t, hide_curl_password_at(t, at, mut s), "curl")
+    }
+}
+
+const PASSWORD_CLIENTS: str = "mysql mysqldump mysqladmin mysqlimport mysqlcheck mysqlshow mysqlslap mysqlpump mysqlbinlog mysqlsh mariadb mariadb-dump mariadb-admin mariadb-import mariadb-check mariadb-show mariadb-binlog sshpass"
+const LEAST_ATTACHED: u64 = 4
+
+/// Whether "-p" with this value publishes a port, as in "docker run --name mysql -p3306:3306".
+priv fn is_port(v: [u8]) -> bool {
+    let digits = count_digits(v, 0, NONE)
+    if digits == v.len() { return digits <= 5 }
+    digits > 0 && (v[digits] == ':' || v[digits] == '.') && is_digit(v[digits + 1])
+}
+
+@inline
+priv fn ends_shell_word(c: u8) -> bool {
+    is_space(c) || is_quote(c) || c == '|' || c == ';' || c == '&' || c == '<' || c == '>' || c == ')' || c == '\\'
+}
+
+/// Whether a name in PASSWORD_CLIENTS can start at "at", which is not one of the last two bytes.
+@inline
+pub fn starts_password_client(t: [u8], at: u64) -> bool {
+    if t[at] == 's' { return t[at + 1] == 's' && t[at + 2] == 'h' }
+    t[at] == 'm' && ((t[at + 1] == 'y' && t[at + 2] == 's') || (t[at + 1] == 'a' && t[at + 2] == 'r'))
+}
+
+/// Applies the rule below at one place and returns where to go on.
+@inline(never)
+pub fn hide_attached_password_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    if at > 0 && (is_name(t[at - 1]) || t[at - 1] == '.') { return next }
+    let k = at
+    while k < t.len() && is_name(t[k]) { k += 1 }
+    if !is_one_of_any_case(t[at..k], PASSWORD_CLIENTS) { return next }
+    while k + 2 < t.len() && k <= at + 2000 && t[k] != '\n' && t[k] != '|' && t[k] != ';' {
+        if (is_blank(t[k]) || is_quote(t[k])) && t[k + 1] == '-' && t[k + 2] == 'p' {
+            let from = skip_quote(t, k + 3)
+            let to = from
+            while to < t.len() && (if from > k + 3 { t[to] != t[from - 1] && t[to] != '\n' } else { !ends_shell_word(t[to]) }) { to += 1 }
+            if to - from >= LEAST_ATTACHED && !is_port(t[from..to]) && !is_placeholder(t[from..to]) {
+                s.hide(t, from, to, "PASSWORD")
+                return to
+            }
+        }
+        k += 1
+    }
+    next
+}
+
+/// Hides the password in "mysql -u root -pVALUE". These clients take no space after "-p".
+pub fn hide_attached_passwords(t: [u8], mut s: Sink) {
+    let at: u64 = 0
+    while at + 8 < t.len() {
+        at = if starts_password_client(t, at) { hide_attached_password_at(t, at, mut s) } else { at + 1 }
+    }
+}
+
+/// Where the password starts after the -u or --user option at "at", or NONE.
+priv fn find_curl_password(t: [u8], at: u64) -> u64 {
+    let i = if has_at(t, at, "--user") { at + 6 } else if has_at(t, at, "-u") { at + 2 } else { return NONE }
+    if i < t.len() && (t[i] == ' ' || t[i] == '=') { i += 1 }
+    i = skip_quote(t, i)
+    while i < t.len() && !is_space(t[i]) && t[i] != ':' && t[i] != '"' && t[i] != '\'' { i += 1 }
+    if i < t.len() && t[i] == ':' { i + 1 } else { NONE }
+}

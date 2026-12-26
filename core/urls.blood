@@ -1,0 +1,145 @@
+namespace bloodspill
+
+const DATABASE_SCHEMES: str = "postgres postgresql pg mysql mysql2 mariadb mongodb mongodb+srv redis rediss valkey valkeys amqp amqps mssql sqlserver clickhouse clickhouses cockroachdb libsql neo4j neo4j+s bolt nats sqlalchemy"
+const THROWAWAY_PASSWORDS: str = "postgres mysql redis root admin user guest test dev local minioadmin p pw pwd pass passwd password secret"
+
+priv fn is_url_stop(c: u8) -> bool { is_space(c) || c == '/' || is_quote(c) || c == '<' || c == '>' || c == '\\' }
+
+/// The URL scheme that ends at "at", up to 24 bytes long.
+priv fn read_scheme(t: [u8], at: u64) -> [u8] {
+    let least = if at > 24 { at - 24 } else { 0 }
+    let from = at
+    let i = at
+    while i > least && (is_alnum(t[i - 1]) || t[i - 1] == '+' || t[i - 1] == '.' || t[i - 1] == '-') {
+        i -= 1
+        if is_letter(t[i]) { from = i }
+    }
+    t[from..at]
+}
+
+priv fn is_database_scheme(scheme: [u8]) -> bool {
+    if ends_with_one_of(scheme, DATABASE_SCHEMES, true) { return true }
+    let i = scheme.len()
+    while i > 0 && is_word(scheme[i - 1]) { i -= 1 }
+    i > 0 && i < scheme.len() && scheme[i - 1] == '+'
+}
+
+priv fn is_local_host(host: [u8]) -> bool {
+    if is_one_of_any_case(host, "localhost 0.0.0.0 [:] [::] [::1] host.docker.internal") { return true }
+    if !has_at(host, 0, "127.") { return false }
+    let dots: u64 = 0
+    for i in 3..host.len() {
+        if host[i] == '.' {
+            dots += 1
+            if i + 1 == host.len() || !is_digit(host[i + 1]) { return false }
+        } else if !is_digit(host[i]) {
+            return false
+        }
+    }
+    dots == 3
+}
+
+priv fn is_example_host(host: [u8]) -> bool {
+    for name in ["example.com", "example.org", "example.net", "example", "test", "invalid", "localhost"] {
+        if ends_with_any_case(host, name) {
+            let from = host.len() - name.len()
+            if from == 0 || host[from - 1] == '.' { return true }
+        }
+    }
+    false
+}
+
+priv fn is_single_label(host: [u8]) -> bool {
+    for c in host {
+        if !(is_letter(c) || c == '_') { return false }
+    }
+    true
+}
+
+/// A throwaway password on a local or single-label host stays readable, because local test output
+/// prints it all the time. A real password on localhost is hidden: a tunnel to a production
+/// database also listens there.
+priv fn is_local_default(user: [u8], password: [u8], host: [u8]) -> bool {
+    if !std.bytes.eq(user, password) && !is_one_of_any_case(password, THROWAWAY_PASSWORDS) { return false }
+    is_local_host(host) || is_example_host(host) || is_single_label(host)
+}
+
+priv fn read_host_end(t: [u8], from: u64) -> u64 {
+    if from < t.len() && t[from] == '[' {
+        let i = from + 1
+        while i < t.len() && (is_hex(t[i]) || t[i] == ':') { i += 1 }
+        if i > from + 1 && i < t.len() && t[i] == ']' { return i + 1 }
+    }
+    let i = from
+    while i < t.len() && !is_url_stop(t[i]) && t[i] != '?' && t[i] != '#' && t[i] != ',' && t[i] != ':' { i += 1 }
+    i
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_url_password_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    let from = at + 3
+    let colon = from
+    while colon < t.len() && !is_url_stop(t[colon]) && t[colon] != ':' && t[colon] != '@' { colon += 1 }
+    if colon < t.len() && t[colon] == ':' {
+        let i = colon + 1
+        let last = NONE
+        while i < t.len() && !is_url_stop(t[i]) {
+            if t[i] == '@' && i > colon + 1 { last = i }
+            i += 1
+        }
+        if last != NONE {
+            next = read_host_end(t, last + 1)
+            hide_password(t, at, from, colon, last, next, mut s)
+        }
+    }
+    next
+}
+
+/// Hides the password in scheme://user:password@host and keeps the rest.
+pub fn hide_url_passwords(t: [u8], mut s: Sink) {
+    let at = find(t, 0, "://")
+    while at != NONE {
+        at = find(t, hide_url_password_at(t, at, mut s), "://")
+    }
+}
+
+priv fn hide_password(t: [u8], at: u64, from: u64, colon: u64, last: u64, end: u64, mut s: Sink) {
+    let user = t[from..colon]
+    let password = t[colon + 1..last]
+    let is_database = is_database_scheme(read_scheme(t, at))
+    if !is_database {
+        for c in password {
+            if c == '?' || c == '#' { return }
+        }
+    }
+    let is_word_password = has_at_any_case(password, 0, "my") || has_at_any_case(password, 0, "test") || has_at_any_case(password, 0, "dev")
+    if is_placeholder(password) && !is_word_password { return }
+    let host = t[last + 1..end]
+    if is_local_default(user, password, host) || is_in_domains(host, s.allow.domains) { return }
+    if user.len() >= 32 && is_random(user) { s.hide(t, from, colon, "URL_USER") }
+    s.hide(t, colon + 1, last, if is_database { "DB_URL" } else { "URL_PASSWORD" })
+}
+
+/// Applies the rule below at one place and returns where to go on.
+pub fn hide_url_token_at(t: [u8], at: u64, mut s: Sink) -> u64 {
+    let next = at + 1
+    let from = at + 3
+    let to = from
+    while to < t.len() && !is_url_stop(t[to]) && t[to] != ':' && t[to] != '@' { to += 1 }
+    let end = if to < t.len() && t[to] == ':' { to + 1 } else { to }
+    if to - from >= 20 && end < t.len() && t[end] == '@' {
+        let host = t[end + 1..read_host_end(t, end + 1)]
+        if is_random(t[from..to]) && !is_in_domains(host, s.allow.domains) { s.hide(t, from, to, "URL_TOKEN") }
+        next = end + 1
+    }
+    next
+}
+
+/// Hides a random user name with no password, as in a Sentry DSN.
+pub fn hide_url_tokens(t: [u8], mut s: Sink) {
+    let at = find(t, 0, "://")
+    while at != NONE {
+        at = find(t, hide_url_token_at(t, at, mut s), "://")
+    }
+}

@@ -1,0 +1,50 @@
+namespace bloodspill
+
+pub struct Category { name: str, bit: u32, summary: str }
+
+pub const SECRETS_ENV: u32 = 1
+pub const SECRETS_URLS: u32 = 2
+pub const SECRETS_KEYS: u32 = 4
+pub const SECRETS_TOKENS: u32 = 8
+pub const SECRETS_HEADERS: u32 = 16
+pub const SECRETS_ASSIGNMENTS: u32 = 32
+pub const SECRETS_GENERIC: u32 = 64
+pub const PII_EMAIL: u32 = 128
+pub const PII_SSN: u32 = 256
+pub const PII_PHONE: u32 = 512
+pub const PII_CREDIT_CARD: u32 = 1024
+pub const PII_IP: u32 = 2048
+pub const PII_OTHER: u32 = 4096
+pub const CUSTOM: u32 = 8192
+
+pub const ALL_SECRETS: u32 = 127
+pub const ALL_PII: u32 = 8064
+pub const DEFAULT_CATEGORIES: u32 = 8319
+
+pub const CATEGORIES: [Category; 14] = [
+    Category { name: "secrets.env", bit: SECRETS_ENV, summary: "values of secret environment variables and credential files on this machine" },
+    Category { name: "secrets.urls", bit: SECRETS_URLS, summary: "passwords and tokens in connection URLs" },
+    Category { name: "secrets.keys", bit: SECRETS_KEYS, summary: "PEM, OpenSSH, and PGP private keys" },
+    Category { name: "secrets.tokens", bit: SECRETS_TOKENS, summary: "provider API keys, JWTs, and age identities" },
+    Category { name: "secrets.headers", bit: SECRETS_HEADERS, summary: "auth headers, cookies, signed URLs, webhook URLs, netrc, and curl -u" },
+    Category { name: "secrets.assignments", bit: SECRETS_ASSIGNMENTS, summary: "random values assigned to names such as API_KEY or password" },
+    Category { name: "secrets.generic", bit: SECRETS_GENERIC, summary: "other secrets, found by the model" },
+    Category { name: "pii.email", bit: PII_EMAIL, summary: "email addresses" },
+    Category { name: "pii.ssn", bit: PII_SSN, summary: "US Social Security numbers" },
+    Category { name: "pii.phone", bit: PII_PHONE, summary: "US and international phone numbers" },
+    Category { name: "pii.credit_card", bit: PII_CREDIT_CARD, summary: "payment card numbers that pass the Luhn check" },
+    Category { name: "pii.ip", bit: PII_IP, summary: "public IPv4 and IPv6 addresses" },
+    Category { name: "pii.other", bit: PII_OTHER, summary: "other personal data, found by the model" },
+    Category { name: "custom", bit: CUSTOM, summary: "your own rules from the config file" },
+]
+
+/// The categories that "name" stands for: one category, "secrets", "pii", or "all". 0 when unknown.
+pub fn read_category(name: [u8]) -> u32 {
+    if std.bytes.eq(name, "secrets") { return ALL_SECRETS }
+    if std.bytes.eq(name, "pii") { return ALL_PII }
+    if std.bytes.eq(name, "all") { return ALL_SECRETS | ALL_PII | CUSTOM }
+    for i in 0..CATEGORIES.len() {
+        if std.bytes.eq(name, CATEGORIES[i].name) { return CATEGORIES[i].bit }
+    }
+    0
+}

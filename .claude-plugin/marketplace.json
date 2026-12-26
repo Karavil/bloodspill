@@ -1,0 +1,14 @@
+{
+  "name": "bloodspill",
+  "description": "Redact secrets in coding agent tool output",
+  "owner": {
+    "name": "Bloodspill"
+  },
+  "plugins": [
+    {
+      "name": "bloodspill",
+      "source": "./clients/claude-code",
+      "description": "Redacts secrets, and optionally personal data, from tool output before Claude reads it."
+    }
+  ]
+}

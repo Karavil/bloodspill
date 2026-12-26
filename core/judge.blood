@@ -1,0 +1,213 @@
+namespace bloodspill
+
+const LITERALS: str = "true false null undefined none nil string number boolean unknown required optional async await yield yield* function return"
+const PLACEHOLDER_WORDS: str = "your my example dummy fake placeholder changeme change insert todo replace mock stub sample redacted test nota not-a not_a"
+
+priv fn is_segment_break(c: u8) -> bool {
+    is_space(c) || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == ',' || c == '@'
+}
+
+/// `v12`, `Word`, `word12`, or `WORD12`.
+priv fn is_word_shape(s: [u8]) -> bool {
+    let n = s.len()
+    let digits: u64 = 0
+    while digits < n && is_digit(s[n - 1 - digits]) { digits += 1 }
+    if digits > 3 || digits == n { return false }
+    let size = n - digits
+    let from: u64 = if size > 1 && is_upper(s[0]) && is_lower(s[1]) { 1 } else { 0 }
+    if size - from > 20 { return false }
+    let lower = is_lower(s[from])
+    for i in from..size {
+        if !(if lower { is_lower(s[i]) } else { is_upper(s[i]) }) { return false }
+    }
+    true
+}
+
+pub fn is_all_digits(s: [u8]) -> bool {
+    for c in s {
+        if !is_digit(c) { return false }
+    }
+    true
+}
+
+/// Whether the value reads as words, such as `design-token-primary` or `sessionToken2`.
+pub fn is_readable(v: [u8]) -> bool {
+    let n = v.len()
+    let letters: u64 = 0
+    let words: u64 = 0
+    let numbers: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if is_segment_break(v[i]) {
+            i += 1
+        } else {
+            let from = i
+            i += 1
+            while i < n && !is_segment_break(v[i]) && !(is_lower(v[i - 1]) && is_upper(v[i])) { i += 1 }
+            let segment = v[from..i]
+            if segment.len() <= 4 && is_all_digits(segment) {
+                numbers += 1
+            } else {
+                if !is_word_shape(segment) { return false }
+                letters += segment.len()
+                words += 1
+            }
+        }
+    }
+    if words > 0 { return letters >= words * 3 }
+    numbers == 0 || n < 12
+}
+
+/// Shannon entropy in bits per byte.
+pub fn measure_entropy(v: [u8]) -> f64 {
+    let counts: [u32; 256] = [0; 256]
+    for c in v { counts[c] += 1 }
+    let sum = 0.0f64
+    for c in counts {
+        if c > 1 {
+            let x = c.to_f64()
+            sum += x * std.f64.log2(x)
+        }
+    }
+    let n = v.len().to_f64()
+    std.f64.log2(n) - sum / n
+}
+
+/// Whether the value looks generated, not written by a person.
+pub fn is_random(v: [u8]) -> bool {
+    if v.len() < 8 { return false }
+    let digit = false
+    let lower = false
+    let upper = false
+    for c in v {
+        if is_digit(c) { digit = true }
+        if is_lower(c) { lower = true }
+        if is_upper(c) { upper = true }
+    }
+    if !(lower || upper) || !(digit || (lower && upper && v.len() >= 20)) { return false }
+    if is_readable(v) || is_placeholder(v) { return false }
+    measure_entropy(v) >= (if v.len() >= 16 { 2.9 } else { 2.5 })
+}
+
+priv fn is_repeat(v: [u8], c: u8, least: u64) -> bool {
+    if v.len() < least { return false }
+    for x in v {
+        if to_lower(x) != c { return false }
+    }
+    true
+}
+
+priv fn starts_like_placeholder(v: [u8]) -> bool {
+    if v.len() == 0 { return false }
+    let c = v[0]
+    if c == '$' || c == '<' || c == '{' || c == '[' { return true }
+    if has_at(v, 0, "***") || has_at(v, 0, "...") { return true }
+    if c == '%' {
+        let i: u64 = 1
+        while i < v.len() && (is_letter(v[i]) || v[i] == '_') { i += 1 }
+        if i > 1 && i < v.len() && v[i] == '%' { return true }
+    }
+    is_repeat(v, 'x', 4) || is_repeat(v, '0', 6) || equals_any_case(v, "123456789") || equals_any_case(v, "1234567890")
+}
+
+priv fn is_literal(v: [u8]) -> bool {
+    if is_one_of_any_case(v, LITERALS) { return true }
+    if !has_at_any_case(v, 0, "process.env") && !has_at_any_case(v, 0, "import.meta") { return false }
+    for c in v {
+        if c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+priv fn starts_with_placeholder_word(v: [u8]) -> bool {
+    let words: [u8] = PLACEHOLDER_WORDS
+    let i: u64 = 0
+    while i < words.len() {
+        let from = i
+        while i < words.len() && words[i] != ' ' { i += 1 }
+        let size = i - from
+        let same = size <= v.len()
+        if same {
+            for k in 0..size {
+                let c = if v[k] == ' ' { '-' } else { to_lower(v[k]) }
+                if c != words[from + k] {
+                    same = false
+                    break
+                }
+            }
+        }
+        if same && (size == v.len() || v[size] == '-' || v[size] == '_' || v[size] == ' ' || v[size] == '.') { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether the value stands in for a secret: `$TOKEN`, `<token>`, `xxxx`, `your-key`, `null`.
+pub fn is_placeholder(v: [u8]) -> bool {
+    if starts_like_placeholder(v) || is_literal(v) { return true }
+    let n = v.len()
+    if n >= 3 && has_at(v, n - 3, "...") { return true }
+    for i in 0..n {
+        let c = v[i]
+        if c == '$' && has_at(v, i, "$${") { return true }
+        if c == '*' && has_at(v, i, "****") { return true }
+        if c == '[' && has_at_any_case(v, i, "[redacted") { return true }
+        if c == 226 && i + 2 < n && v[i + 1] == 128 && v[i + 2] == 166 { return true }
+    }
+    starts_with_placeholder_word(v) && (n < 24 || is_readable(v))
+}
+
+/// Whether a part of `v` between separators has at least `least` bytes and looks random.
+pub fn has_random_part(v: [u8], separator: u8, least: u64) -> bool {
+    let from: u64 = 0
+    for i in 0..=v.len() {
+        if i == v.len() || v[i] == separator {
+            if i - from >= least && is_random(v[from..i]) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// Whether the value is a file path with no random part.
+pub fn is_path(v: [u8]) -> bool {
+    let n = v.len()
+    let i: u64 = 0
+    if i < n && v[i] == '~' {
+        i += 1
+    } else {
+        while i < n && i < 2 && v[i] == '.' { i += 1 }
+    }
+    if i >= n || v[i] != '/' { return false }
+    for k in i..n {
+        let c = v[k]
+        if !(is_word(c) || c == '.' || c == '@' || c == '/' || c == '-') { return false }
+    }
+    !has_random_part(v, '/', 16)
+}
+
+priv fn is_identifier_byte(c: u8) -> bool { is_word(c) || c == '$' }
+
+/// Whether an unquoted value is code that names a value, such as `session.accessToken`.
+pub fn is_code_reference(v: [u8]) -> bool {
+    if contains(v, "::") { return true }
+    let n = v.len()
+    if n == 0 || is_digit(v[0]) || !is_identifier_byte(v[0]) { return false }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = v[i]
+        if is_identifier_byte(c) {
+            if is_digit(c) { digits += 1 }
+            i += 1
+        } else {
+            if c == '?' || c == '!' { i += 1 }
+            if i + 1 >= n || v[i] != '.' || !is_identifier_byte(v[i + 1]) || is_digit(v[i + 1]) { return false }
+            dots += 1
+            i += 1
+        }
+    }
+    if dots == 0 { return n < 24 && digits < 2 }
+    !has_random_part(v, '.', 16)
+}

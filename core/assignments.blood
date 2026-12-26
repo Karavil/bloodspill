@@ -1,0 +1,314 @@
+namespace bloodspill
+
+const KEY_KINDS: [str; 19] = ["api", "access", "secret", "private", "signing", "encryption", "decryption", "master", "auth", "deploy", "service", "role", "age", "license", "admin", "account", "shared", "session", "management"]
+const SECRET_WORDS: [str; 12] = ["tokens", "token", "secrets", "secret", "password", "passwd", "passphrase", "passcode", "pwd", "credentials", "credential", "authorization"]
+const NAME_STARTS: str = "api|acc|sec|pri|sig|enc|dec|mas|aut|dep|ser|rol|age|lic|adm|sha|ses|man|tok|pas|pwd|cre|key|log"
+const PUBLIC_TOKEN_KINDS: str = "max min num total input output prompt completion cache cached reasoning next previous prev page continuation cursor sync design theme color cancel cancellation syntax eof stop pad bos eos"
+const PUBLIC_KEY_KINDS: str = "public publishable primary foreign sort partition idempotency cache object s3 row group query storage project issue registry ssh_host routing dedupe lookup translation"
+const PUBLIC_SUFFIXES: str = "_ID _IDS _UUID _ADDRESS _ENCODING _OVERRIDE _FILE _PATH _DIR _NAME _ALIAS _URL _URI _HOST _COUNT _TTL _PREFIX _SUFFIX _LENGTH _SIZE _LIMIT _TYPE _HEADER _ISSUER _AUDIENCE _VERSION _EXPIRY _EXPIRES _EXPIRATION _AT _SECONDS _MS _SOURCE _FORMAT _ALGORITHM _REGION _SCOPE _SCOPES _ENABLED _REQUIRED _PATTERN _REGEX _ENV _VAR"
+const VALUE_SUFFIXES: str = "base64 b64 p8 pem plain plaintext value prod production dev staging"
+const MAX_QUOTED: u64 = 32768
+const MAX_BARE: u64 = 2048
+
+pub fn build_name_starts() -> Prefilter {
+    let f = Prefilter.new()
+    let from: u64 = 0
+    while from < NAME_STARTS.len() {
+        f.add_starts(NAME_STARTS[from..from + 3], from / 4)
+        from += 4
+    }
+    f.fold()
+    f
+}
+
+/// The end of the secret word that starts at "at", such as "api_key" or "password", or NONE.
+priv fn match_secret_word(t: [u8], at: u64) -> u64 {
+    let kind = match_first_any_case(t, at, KEY_KINDS)
+    if kind != NONE {
+        let i = if kind < t.len() && (t[kind] == '_' || t[kind] == '-') { kind + 1 } else { kind }
+        if has_at_any_case(t, i, "key") {
+            i += 3
+            return if i < t.len() && to_lower(t[i]) == 's' { i + 1 } else { i }
+        }
+    }
+    let word = match_first_any_case(t, at, SECRET_WORDS)
+    if word != NONE { return word }
+    if at >= 2 && t[at - 1] == '_' && is_alnum(t[at - 2]) && has_at_any_case(t, at, "key") {
+        let i = if at + 3 < t.len() && to_lower(t[at + 3]) == 's' { at + 4 } else { at + 3 }
+        if i >= t.len() || !is_letter(t[i]) { return i }
+    }
+    NONE
+}
+
+priv fn skip_colors(t: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 1 < t.len() && t[at] == 27 && t[at + 1] == '[' {
+        let i = at + 2
+        while i < t.len() && (is_digit(t[i]) || t[i] == ';') { i += 1 }
+        if i >= t.len() || t[i] != 'm' { return at }
+        at = i + 1
+    }
+    at
+}
+
+priv fn skip_type_annotation(t: [u8], from: u64) -> u64 {
+    let i = skip_blank(t, from)
+    if i >= t.len() || t[i] != ':' { return from }
+    i = skip_blank(t, i + 1)
+    if !has_at(t, i, "string") && !has_at(t, i, "String") { return from }
+    let equals = skip_blank(t, i + 6)
+    if equals < t.len() && t[equals] == '=' { i + 6 } else { from }
+}
+
+/// The end of "=>", ":=", "==", "!=", ":", "=", or the ">" of an XML tag at "at", or NONE.
+priv fn match_operator(t: [u8], at: u64) -> u64 {
+    if at >= t.len() { return NONE }
+    let c = t[at]
+    let next: u8 = if at + 1 < t.len() { t[at + 1] } else { 0 }
+    if c == '=' {
+        if next == '>' { return at + 2 }
+        if next != '=' { return at + 1 }
+        return if at + 2 < t.len() && t[at + 2] == '=' { at + 3 } else { at + 2 }
+    }
+    if c == ':' {
+        if next == '=' { return at + 2 }
+        return if next == ':' { NONE } else { at + 1 }
+    }
+    if c == '!' && next == '=' { return if at + 2 < t.len() && t[at + 2] == '=' { at + 3 } else { at + 2 } }
+    if c == '>' {
+        let i = at + 1
+        while i < t.len() && !is_space(t[i]) && t[i] != '<' && t[i] != '>' { i += 1 }
+        if i - at > 6 && has_at(t, i, "</") { return at + 1 }
+    }
+    NONE
+}
+
+@derive(Copy)
+priv struct Name { from: u64, word: u64, word_end: u64, to: u64, operator: u64, operator_end: u64, value: u64 }
+
+/// Reads the rest of the name and the operator after a secret word.
+priv fn read_name(t: [u8], word: u64, word_end: u64) -> Option<Name> {
+    let from = word
+    while from > 0 && word - from < 80 && is_name(t[from - 1]) { from -= 1 }
+    let to = word_end
+    while to < t.len() && to - word_end < 48 && is_name(t[to]) { to += 1 }
+    let i = to
+    let quote = if i < t.len() && t[i] == '\\' { i + 1 } else { i }
+    if quote < t.len() && is_quote(t[quote]) { i = quote + 1 }
+    if i < t.len() && t[i] == ']' { i += 1 }
+    i = skip_type_annotation(t, skip_colors(t, i))
+    let end = match_operator(t, skip_blank(t, i))
+    let value = if end != NONE { skip_blank(t, end) } else { skip_blank(t, i) }
+    if value == i { return .None }
+    .Some(Name { from: from, word: word, word_end: word_end, to: to, operator: i, operator_end: value, value: skip_colors(t, value) })
+}
+
+priv fn is_upper_name(name: [u8]) -> bool {
+    if !is_upper(name[0]) { return false }
+    for c in name {
+        if !(is_upper(c) || is_digit(c) || c == '_') { return false }
+    }
+    true
+}
+
+priv fn is_value_suffix(suffix: [u8]) -> bool {
+    if suffix.len() == 0 { return true }
+    let from: u64 = if suffix[0] == '_' || suffix[0] == '-' { 1 } else { 0 }
+    let rest = suffix[from..]
+    if rest.len() == 0 { return false }
+    is_one_of_any_case(rest, VALUE_SUFFIXES) || is_all_digits(rest)
+}
+
+/// Whether "name" ends with one of the kinds, then an optional "_" or "-", then the word or its plural.
+priv fn ends_with_kind(name: [u8], word: str, kinds: str) -> bool {
+    let n = name.len()
+    if n > 0 && to_lower(name[n - 1]) == 's' { n -= 1 }
+    if !ends_with_any_case(name[..n], word) { return false }
+    n -= word.len()
+    if n > 0 && (name[n - 1] == '_' || name[n - 1] == '-') { n -= 1 }
+    ends_with_one_of(name[..n], kinds, true)
+}
+
+priv fn is_public_name(name: [u8]) -> bool {
+    ends_with_kind(name, "token", PUBLIC_TOKEN_KINDS) || ends_with_kind(name, "key", PUBLIC_KEY_KINDS)
+}
+
+/// Whether the name is a command-line option that takes one value, such as --token.
+priv fn is_option(name: [u8]) -> bool {
+    let n = name.len()
+    if n < 4 || name[0] != '-' || name[1] != '-' || !is_letter(name[2]) { return false }
+    for i in 3..n - 1 {
+        if !(is_letter(name[i]) || name[i] == '-') { return false }
+    }
+    to_lower(name[n - 1]) != 's'
+}
+
+/// Whether only "export", "declare -x", or diff marks come before the name on its line.
+priv fn starts_line(t: [u8], name: u64) -> bool {
+    let least = if name >= 40 { name - 40 } else { 0 }
+    for prefix in ["", "export ", "declare -x "] {
+        let size = prefix.len()
+        if name - least >= size && has_at(t, name - size, prefix) {
+            let i = name - size
+            while i > least && (t[i - 1] == '+' || t[i - 1] == '-' || is_blank(t[i - 1])) { i -= 1 }
+            if i > least && (t[i - 1] == '\n' || t[i - 1] == '\r') { return true }
+            if i == 0 { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Value { from: u64, to: u64, quoted: bool }
+
+priv fn read_value(t: [u8], at: u64, is_environment_line: bool) -> Option<Value> {
+    if at >= t.len() { return .None }
+    let escaped = t[at] == '\\' && at + 1 < t.len() && is_quote(t[at + 1])
+    if escaped || is_quote(t[at]) {
+        let quote = if escaped { t[at + 1] } else { t[at] }
+        let from = if escaped { at + 2 } else { at + 1 }
+        let limit = std.num.min(t.len(), from + MAX_QUOTED)
+        let i = from
+        while i < limit && t[i] != '\n' {
+            if escaped {
+                if t[i] == '\\' && i + 1 < t.len() && t[i + 1] == quote { break }
+                i += 1
+            } else {
+                if t[i] == quote { break }
+                i += if t[i] == '\\' { 2 } else { 1 }
+            }
+        }
+        let closes = if escaped { i + 1 < t.len() && t[i] == '\\' && t[i + 1] == quote } else { i < t.len() && t[i] == quote }
+        if closes { return .Some(Value { from: from, to: i, quoted: true }) }
+    }
+    let to = at
+    while to < t.len() && to - at < MAX_BARE && !is_space(t[to]) && (is_environment_line || !ends_bare_value(t[to])) { to += 1 }
+    if to == at { .None } else { .Some(Value { from: at, to: to, quoted: false }) }
+}
+
+priv fn ends_bare_value(c: u8) -> bool {
+    is_quote(c) || c == ',' || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')'
+        || c == '{' || c == '}' || c == '[' || c == ']' || c == '\\'
+}
+
+priv fn has_url_scheme(v: [u8]) -> bool {
+    if v.len() == 0 || !is_letter(v[0]) { return false }
+    let i: u64 = 1
+    while i < v.len() && (is_alnum(v[i]) || v[i] == '+' || v[i] == '.' || v[i] == '-') { i += 1 }
+    has_at(v, i, "://")
+}
+
+/// Whether the value is a sentence once its punctuation is gone.
+priv fn is_sentence(v: [u8], mut scratch: std.bytes.Bytes) -> bool {
+    let spaced = false
+    scratch.clear()
+    for c in v {
+        if is_space(c) { spaced = true }
+        if !(c == '\'' || c == '!' || c == '?' || c == ';' || c == '(' || c == ')' || c == '"') { scratch.push_byte(c) }
+    }
+    spaced && is_readable(scratch)
+}
+
+priv fn is_secret_value(v: [u8], quoted: bool, is_password: bool, is_environment: bool, mut scratch: std.bytes.Bytes) -> bool {
+    if v.len() < (if is_password { 6 } else { 8 }) { return false }
+    if is_placeholder(v) || is_path(v) || has_url_scheme(v) { return false }
+    if !quoted && !is_environment && is_code_reference(v) { return false }
+    if is_all_digits(v) { return is_password }
+    if is_sentence(v, mut scratch) { return false }
+    let digit = false
+    let letter = false
+    let symbol = false
+    for c in v {
+        if is_digit(c) { digit = true }
+        if is_letter(c) { letter = true }
+        if !(is_letter(c) || c == '_' || c == '$' || c == '.' || c == '-' || is_space(c)) { symbol = true }
+    }
+    if is_random(v) { return quoted || is_environment || digit || v.len() >= 24 }
+    if is_environment { return is_password || v.len() >= 12 }
+    if !is_password || is_readable(v) { return false }
+    letter && (if quoted { symbol } else { digit }) && is_word(v[0])
+}
+
+/// Whether the value updates the name itself with a number or an SQL parameter, as in
+/// "SET tokens=tokens+?3".
+priv fn is_update_expression(name: [u8], v: [u8]) -> bool {
+    let n = name.len()
+    if v.len() < n + 2 || !std.bytes.starts_with(v, name) { return false }
+    let operator = v[n]
+    if !(operator == '+' || operator == '-' || operator == '*' || operator == '/' || operator == '%') { return false }
+    let rest = v[n + 1..]
+    if rest[0] != '?' && rest[0] != '$' && rest[0] != ':' { return is_all_digits(rest) }
+    for c in rest[1..] {
+        if !is_word(c) { return false }
+    }
+    true
+}
+
+priv fn push_label(name: [u8], mut label: std.bytes.Bytes) {
+    label.clear()
+    let i: u64 = 0
+    while i < name.len() && name[i] == '-' { i += 1 }
+    for k in i..name.len() {
+        let c = name[k]
+        if k > i && is_upper(c) && (is_lower(name[k - 1]) || is_digit(name[k - 1])) { label.push_byte('_') }
+        label.push_byte(if c == '-' { '_' } else { to_upper(c) })
+    }
+    label.truncate(48)
+}
+
+/// Hides the value given to the secret name at "at" and returns where to go on.
+pub fn hide_assignment_at(t: [u8], at: u64, mut s: Sink, mut scratch: std.bytes.Bytes) -> u64 {
+    let first = t[at] | 32
+    if first == 'l' || first == 'p' || first == 'c' {
+        if find_told_password(t, at) is .Some(v) {
+            s.hide(t, v.from, v.to, "PASSWORD")
+            return v.to
+        }
+    }
+    let end = match_secret_word(t, at)
+    if end == NONE { at + 1 } else { hide_assignment(t, at, end, mut s, mut scratch) }
+}
+
+/// Hides random-looking values assigned to secret names in env files, JSON, YAML, code, query
+/// strings, XML, and command-line options, and passwords that a sentence gives.
+pub fn hide_assignments(t: [u8], starts: Prefilter, mut s: Sink, mut scratch: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at + 2 < t.len() {
+        at = if starts.groups_at(t, at) == 0 { at + 1 } else { hide_assignment_at(t, at, mut s, mut scratch) }
+    }
+}
+
+/// Hides the value of one assignment and returns where to go on.
+priv fn hide_assignment(t: [u8], word: u64, word_end: u64, mut s: Sink, mut scratch: std.bytes.Bytes) -> u64 {
+    let .Some(n) = read_name(t, word, word_end) else { return word_end }
+    let name = t[n.from..n.to]
+    let operator = t[n.operator..n.operator_end]
+    let found = t[word..word_end]
+    let is_generic_key = to_lower(found[0]) == 'k'
+    if is_generic_key {
+        for c in found {
+            if is_lower(c) { return word_end }
+        }
+        let c = operator[0]
+        if is_blank(c) || ((c == '=' || c == '>') && is_blank(operator[operator.len() - 1])) { return word_end }
+    }
+    let upper = is_upper_name(name)
+    let suffix = t[word_end..n.to]
+    if !is_value_suffix(suffix) && !(upper && suffix[0] == '_') { return word_end }
+    if is_public_name(name) || (upper && ends_with_one_of(name, PUBLIC_SUFFIXES, false)) { return word_end }
+    if is_blank(operator[0]) && skip_blank(operator, 0) == operator.len() && !is_option(name) { return word_end }
+    let is_environment = upper && operator.len() == 1 && operator[0] == '='
+    let is_environment_line = is_environment && starts_line(t, n.from)
+    let .Some(v) = read_value(t, n.value, is_environment_line) else { return word_end }
+    let value = t[v.from..v.to]
+    if !v.quoted && is_update_expression(name, value) { return word_end }
+    let is_password = to_lower(found[0]) == 'p' && (to_lower(found[1]) == 'a' || to_lower(found[1]) == 'w')
+    if !is_secret_value(value, v.quoted, is_password, is_environment, mut scratch) { return word_end }
+    push_label(name, mut scratch)
+    let to = v.to
+    if !v.quoted {
+        while to < t.len() && !is_space(t[to]) && (is_environment_line || is_name(t[to]) || is_base64(t[to]) || t[to] == '=' || t[to] == '.' || t[to] == '~') { to += 1 }
+    }
+    s.hide(t, v.from, to, scratch)
+    to
+}

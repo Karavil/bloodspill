@@ -1,0 +1,148 @@
+namespace bloodspill
+
+const IGNORE: u64 = 1
+const DEFAULT: u64 = 0
+const SIGHUP: i32 = 1
+const SIGINT: i32 = 2
+const SIGQUIT: i32 = 3
+const SIGUSR1: i32 = 10
+const SIGUSR2: i32 = 12
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIGTSTP: i32 = 20
+const SIGTTOU: i32 = 22
+const BLOCK: i32 = 0
+const SET_MASK: i32 = 2
+const COMMAND_FD: i32 = 3
+const OUTPUT: i32 = 3
+const ATTACHED_HELD_MS: u64 = 1500
+
+/// HUP, INT, QUIT, USR1, USR2, TERM, and WINCH, one bit each.
+const FORWARDED: u64 = 0x08004a07
+
+pub struct Program { arguments: Vec<std.bytes.Bytes> }
+
+priv fn read_c_string(t: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_bytes(t)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+}
+
+/// Runs a program in place of this process, so it returns only when that fails.
+pub fn Program.replace(p: Program) needs { System } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let table: Vec<u64> = []
+        for argument in p.arguments { table.push(read_c_string(argument)?.as_ptr()) }
+        table.push(0)
+        let _ = System.execvp(read_c_string(p.arguments[0])?, table)?
+    }
+}
+
+pub fn read_command() -> std.bytes.Bytes needs { System } {
+    let command = read_all(COMMAND_FD)
+    let _ = System.close(COMMAND_FD)
+    if command.len() > 0 && command.byte(command.len() - 1) == '\n' { command.truncate(command.len() - 1) }
+    command
+}
+
+priv fn describe_failure(p: Program, code: i32) -> str {
+    let shell = p.arguments[0].to_str() ?? "the shell"
+    if code == std.os.ENOENT { "bloodspill could not start $shell: there is no such program\n" } else { "bloodspill could not start $shell: error $code\n" }
+}
+
+/// Runs a program with its stdout and stderr redacted, and ends as the program ended.
+pub fn run_redacted(p: Program, mut r: Redactor) -> i32 needs { System, std.sys.Clock } fails { std.os.Errno } {
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = FORWARDED
+    let old = std.sys.SigSet { words: [0; 16] }
+    let _ = System.sigprocmask(BLOCK, set, mut old)
+    let output = open_pipe()?
+    let errors = open_pipe()?
+    let pid = System.fork()?
+    if pid == 0 {
+        let unused = set
+        let _ = System.sigprocmask(SET_MASK, old, mut unused)
+        let stderr = 2
+        try {
+            let _ = System.dup2(output.write, 1)?
+            let _ = System.dup2(errors.write, 2)?
+            p.replace()?
+        } catch { std.os.Errno { code } => { let _ = write_all(stderr, describe_failure(p, code)) } }
+        System.exit_now(127)
+    }
+    let _ = System.close(output.write)
+    let _ = System.close(errors.write)
+    let _ = System.signal(SIGPIPE, IGNORE)
+    let relays: Vec<Relay> = [Relay.new(output.read, 1), Relay.new(errors.read, 2)]
+    run_relays(mut relays, Source { exit: open_process(pid)?, signals: System.signalfd(-1, set, 0)?, pid: pid }, mut r)
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let result = try System.waitpid(pid, mut status, 0)
+        if result.is_ok() { break }
+    }
+    let number = status.value & 127
+    if number == 0 { return (status.value >> 8) & 255 }
+    let _ = System.signal(number, DEFAULT)
+    let unused = set
+    let _ = System.sigprocmask(SET_MASK, old, mut unused)
+    let _ = System.kill(System.getpid(), number)
+    128 + number
+}
+
+/// The two sides of a shell that is split from its output.
+pub enum Side {
+    /// The shell code that connects the shell to the background process.
+    Shell(std.bytes.Bytes)
+    /// This is the background process. It has to run the relays.
+    Background { relays: Vec<Relay>, source: Source }
+}
+
+/// Puts a background process between a running shell and its output. The shell evaluates the
+/// returned code, so it keeps its functions, exit code, and signals, and no second shell starts.
+///
+/// File 3 is the shell's stdout and file 2 its stderr. File 1 goes to the $$(...) that reads the code.
+pub fn split_from_shell(shell: i32) -> Side needs { System } fails { std.os.Errno } {
+    let exit = open_process(shell)?
+    let output = open_pipe()?
+    let errors = open_pipe()?
+    let opened = open_pipe()?
+    let finished = open_pipe()?
+    let is_terminal = System.isatty(OUTPUT) == 1 && System.isatty(2) == 1
+    let owner = System.fork()?
+    if owner != 0 {
+        let code = std.bytes.Bytes.new()
+        push_connection(mut code, owner, output.write, if is_terminal { output.write } else { errors.write }, opened.write)
+        if is_terminal { push_terminal_setup(mut code, owner, finished.read) }
+        return .Shell(move code)
+    }
+    for number in [SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGPIPE, SIGTERM, SIGTSTP, SIGTTOU] { let _ = System.signal(number, IGNORE) }
+    let _ = System.close(0)
+    let _ = System.close(1)
+    let relays: Vec<Relay> = [Relay.new(output.read, OUTPUT)]
+    if is_terminal { let _ = System.close(errors.write) } else { relays.push(Relay.new(errors.read, 2)) }
+    let own_ends: Vec<i32> = [output.write, opened.write]
+    if !is_terminal { own_ends.push(errors.write) }
+    .Background { relays: move relays, source: Source { exit: exit, held_ms: ATTACHED_HELD_MS, opened: opened.read, own_ends: move own_ends } }
+}
+
+priv fn push_file(mut code: std.bytes.Bytes, owner: i32, fd: i32) {
+    code.push_str("/proc/")
+    code.push_i64(owner.to_i64())
+    code.push_str("/fd/")
+    code.push_i64(fd.to_i64())
+}
+
+priv fn push_connection(mut code: std.bytes.Bytes, owner: i32, output: i32, errors: i32, opened: i32) {
+    code.push_str("exec >")
+    push_file(mut code, owner, output)
+    code.push_str(" 2>")
+    push_file(mut code, owner, errors)
+    code.push_str(" && echo >")
+    push_file(mut code, owner, opened)
+    code.push_str(" || exit 125")
+}
+
+/// A terminal closes soon after the shell exits, so the shell waits until its last output is out.
+priv fn push_terminal_setup(mut code: std.bytes.Bytes, owner: i32, finished: i32) {
+    code.push_str("; export PYTHONUNBUFFERED=$${PYTHONUNBUFFERED-1}; trap 'exec >&- 2>&-; read -rt 1 <")
+    push_file(mut code, owner, finished)
+    code.push_str(" || :' EXIT")
+}

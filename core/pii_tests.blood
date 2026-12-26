@@ -1,0 +1,108 @@
+namespace bloodspill
+
+fn redact_with(config: str, text: str) -> str {
+    let settings = Settings.new()
+    let problem = try {
+        settings.read_config(config, .User)?
+        ""
+    } catch { BadConfig { line, reason } => "line $line: $reason" }
+    if problem != "" { return problem }
+    let r = Redactor.new(move settings, KnownSecrets.new())
+    r.redact(text)
+    r.text.to_str() ?? "not text"
+}
+
+fn redact_pii(text: str) -> str { redact_with("enable = ['pii']", text) }
+
+test "personal data stays readable by default" {
+    let text = "ada@lovelace.org 123-45-6789 (415) 555-2671 4111 1111 1111 1111 8.8.8.8"
+    assert redact_with("", text) == text
+}
+
+test "emails" {
+    assert redact_pii("from Ada <ada.l+x@mail.lovelace.org>.") == "from Ada <[REDACTED:EMAIL]>."
+    assert redact_pii("a@b.io,c@d.dev") == "[REDACTED:EMAIL],[REDACTED:EMAIL]"
+    for text in [
+        "git@github.com:org/repo.git", "https://ada@host.example.org/x", "react@18.2.0", "@types/node@22.1.0-beta.dev", "logo@2x.png",
+        "getty@tty1.service", "ada@localhost", "deploy@build-7.internal.net:/srv", "a@b", "@scope/name", "x@.com", "npm i left-pad@latest",
+    ] {
+        assert redact_pii(text) == text
+    }
+}
+
+test "social security numbers" {
+    assert redact_pii("ssn 123-45-6789.") == "ssn [REDACTED:SSN]."
+    for text in ["000-12-3456", "666-12-3456", "900-12-3456", "123-00-4567", "123-45-0000", "1123-45-6789", "123-45-67890", "123-45-6789-1", "2024-10-11"] {
+        assert redact_pii(text) == text
+    }
+}
+
+test "dates of birth" {
+    for text in ["dob: 1992-04-17", "dob:   1992-04-17", "DOB      04/17/1992", "date_of_birth=1992-04-17", "\"birthDate\": \"1992-04-17\"", "Date of birth\t17/04/1992"] {
+        let date = if contains(text, "1992-") { "1992-04-17" } else if contains(text, "17/04") { "17/04/1992" } else { "04/17/1992" }
+        assert redact_pii(text) == text.replace(date, "[REDACTED:PII]")
+    }
+    for text in [
+        "built 1992-04-17", "dob: 1992-24-17", "dob: 1992-04-17T10:00:00", "dob:\n1992-04-17", "stillborn 1992-04-17", "birthplace: 1992-04-17", "dob: 0092-04-17",
+        "dob: 92-04-17",
+    ] {
+        assert redact_pii(text) == text
+    }
+    assert redact_with("enable = ['pii.email']", "dob: 1992-04-17") == "dob: 1992-04-17"
+}
+
+test "phone numbers" {
+    for text in ["(415) 555-2671", "415-555-2671", "415.555.2671", "1-415-555-2671", "+1 415 555 2671", "+14155552671", "+44 20 7946 0958", "+49 (30) 901820"] {
+        assert redact_pii("call $text now") == "call [REDACTED:PHONE] now"
+    }
+    for text in ["1766700000", "4155552671", "115-555-2671", "415-155-2671", "10.415.555.2671", "@@ -10,7 +10,8 @@", "+12345", "v415.555.2671", "2026-12-25 10:11:12", "+3000000000"] {
+        assert redact_pii(text) == text
+    }
+}
+
+test "card numbers" {
+    for text in ["4111111111111111", "4111 1111 1111 1111", "5500-0000-0000-0004", "378282246310005", "3782 822463 10005", "6011111111111117"] {
+        assert redact_pii("card $text.") == "card [REDACTED:CREDIT_CARD]."
+    }
+    for text in ["4111111111111112", "4111 1111-1111 1111", "1234567812345678", "41111111111111111111111", "id-4111111111111111", "4111 11 11111111 11"] {
+        assert redact_pii(text) == text
+    }
+}
+
+test "ip addresses" {
+    assert redact_pii("from 203.0.113.7:443") == "from [REDACTED:IP_ADDRESS]:443"
+    assert redact_pii("[2606:4700:4700::1111]:53") == "[[REDACTED:IP_ADDRESS]]:53"
+    for text in ["127.0.0.1", "10.0.0.8", "192.168.1.4", "172.20.0.1", "100.64.0.1", "0.0.0.0", "1.2.3", "1.2.3.4.5", "v1.2.3.4", "256.1.1.1", "08.1.1.1", "8.2.4.9", "::1", "fe80::1", "std::io::x", "a::b", "12:34:56"] {
+        assert redact_pii(text) == text
+    }
+    assert redact_with("enable = ['pii.ip']\n[ip]\nprivate = true", "10.0.0.8") == "[REDACTED:IP_ADDRESS]"
+}
+
+test "config" {
+    let rules = "[[rule]]\nlabel = \"ORDER\"\npattern = 'ORD-\\d{6}'\n[[rule]] # exact\nlabel = \"PROJECT\"\nvalues = [\n  \"Falcon\", # comment\n  'Osprey',\n]\n"
+    assert redact_with(rules, "ORD-123456 Falcon ORD-12") == "[REDACTED:ORDER] [REDACTED:PROJECT] ORD-12"
+    assert redact_with("disable = ['custom']\n$rules", "ORD-123456 Falcon") == "ORD-123456 Falcon"
+    assert redact_with("disable = ['pii.ip']\nenable = ['pii']", "8.8.8.8 a@b.io") == "8.8.8.8 [REDACTED:EMAIL]"
+    assert redact_with("enable = ['pii']\n[allow]\nvalues = ['a@b.io']\ndomains = ['lovelace.org']\npatterns = ['\\w+@test\\.dev']",
+        "a@b.io ada@mail.lovelace.org x@test.dev y@test.devs x@notlovelace.org") == "a@b.io ada@mail.lovelace.org x@test.dev [REDACTED:EMAIL] [REDACTED:EMAIL]"
+    assert redact_with("[allow]\ndomains = ['db.lab.io']", "postgres://app:zR8kQ2vN5xT1@db.lab.io/x") == "postgres://app:zR8kQ2vN5xT1@db.lab.io/x"
+}
+
+test "config mistakes name the line" {
+    assert redact_with("\nenabel = ['pii']", "") == "line 2: enabel is not a setting of this section"
+    assert redact_with("enable = ['pi']", "").starts_with("line 1: \"pi\" is not a category. The categories are secrets, pii, all, secrets.env")
+    assert redact_with("enable = 'pii'", "") == "line 1: this value must be a list of strings, such as [\"a\", \"b\"]"
+    assert redact_with("[[rule]]\nlabel = 'A'\n", "") == "line 1: this rule needs a pattern or values"
+    assert redact_with("[[rule]]\nlabel = 'A'\npattern = '(a'", "") == "line 3: the pattern is wrong at character 1: a ( has no closing )"
+    assert redact_with("[rules]", "") == "line 1: this section is unknown. The sections are [allow], [ip], [model], and [[rule]]"
+    assert redact_with("enable = [] x", "") == "line 1: there is extra text after the value"
+}
+
+test "a project file cannot turn redaction off" {
+    for config in ["disable = ['secrets']", "[allow]\npatterns = ['.*']", "[model]\npath = '/tmp/x'"] {
+        let settings = Settings.new()
+        let result = try settings.read_config(config, .Project)
+        assert result.is_err()
+        assert settings.categories == DEFAULT_CATEGORIES
+    }
+}

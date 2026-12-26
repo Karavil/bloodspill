@@ -1,0 +1,6 @@
+# The tests need text that looks like secrets. All of it is made up.
+[extend]
+useDefault = true
+
+[[allowlists]]
+paths = ['''^(.*/)?tests/.*''', '''^(.*/)?core/headers\.blood$''']
