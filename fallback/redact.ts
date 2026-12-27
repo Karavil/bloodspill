@@ -1,4 +1,5 @@
 import { isChosenValue, isCodeReference, isPath, isPlaceholder, isRandom, isReadable } from "./judge-value.ts";
+import { isInReplayToken } from "./replay.ts";
 import { TOKEN_RULES } from "./token-rules.ts";
 
 export type KnownSecret = { label: string; value: string };
@@ -240,7 +241,7 @@ const redactAssignments: Redact = (text) => {
     const value = readValue(text, NAME_END.lastIndex, isEnvironmentLine);
     if (!value || (!value.isQuoted && isUpdateExpression(name, value.text))) continue;
     const isPassword = /pass|pwd/i.test(match[0]);
-    if (!isSecretValue(value, isPassword, isEnvironment)) continue;
+    if (!isSecretValue(value, isPassword, isEnvironment) || isInReplayToken(text, value.start, value.end)) continue;
     const label = name.replace(/^-+/, "").replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toUpperCase();
     result += text.slice(copied, value.start) + mark(label.slice(0, 48));
     copied = value.end;

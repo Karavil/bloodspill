@@ -7,7 +7,7 @@ export type TokenRule = {
   accepts?: (value: string) => boolean;
 };
 
-const START = String.raw`(?:(?<![A-Za-z0-9_])|(?<=\x1b\[[0-9;]*m|\\[nrt]|%[0-9A-Fa-f]{2}))`;
+export const START = String.raw`(?:(?<![A-Za-z0-9_])|(?<=\x1b\[[0-9;]*m|\\[nrt]|%[0-9A-Fa-f]{2}))`;
 
 const token = (
   label: string,

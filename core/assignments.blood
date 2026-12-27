@@ -303,7 +303,7 @@ priv fn hide_assignment(t: [u8], word: u64, word_end: u64, mut s: Sink, mut scra
     let value = t[v.from..v.to]
     if !v.quoted && is_update_expression(name, value) { return word_end }
     let is_password = to_lower(found[0]) == 'p' && (to_lower(found[1]) == 'a' || to_lower(found[1]) == 'w')
-    if !is_secret_value(value, v.quoted, is_password, is_environment, mut scratch) { return word_end }
+    if !is_secret_value(value, v.quoted, is_password, is_environment, mut scratch) || is_in_replay_token(t, v.from, v.to) { return word_end }
     push_label(name, mut scratch)
     let to = v.to
     if !v.quoted {

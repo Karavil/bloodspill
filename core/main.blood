@@ -1,7 +1,7 @@
 namespace bloodspill
 
 const MAX_MODEL: u64 = 4194304
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.2.1"
 const HELP: str = "bloodspill hides secrets and personal data in text.\n
 Usage:
   bloodspill [options]              read stdin, write the redacted text to stdout

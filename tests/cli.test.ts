@@ -34,6 +34,17 @@ describe("modes", () => {
   test.each([[[]], [["--redact"]]])("filter with %p", (args) => {
     expect(run(args)).toEqual({ code: 0, stdout: HIDDEN + " ada@lovelace.org ORD-123456", stderr: "" });
   });
+  test("Blood replay tokens pass the rules and the network", () => {
+    const input = [
+      "  replay token: bt1_10_water_fall_505_0_1_3884",
+      "api_key: bt1_10_water_fall_505_0_1_3884",
+      "session token bt1_8_property_6402547591711310993_8510840093973378773",
+      "token=bt1_10_water_fall_505_0_4_4_1_0_3_3_3_3_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0",
+    ].join("\n");
+    expect(run([], { input }).stdout).toBe(input);
+    expect(run([], { input: "  password: correct-horse-battery-99" }).stdout).toBe("  password: [REDACTED:PASSWORD]");
+    expect(run([], { input: "  api token: sk_live_" + fake(24) }).stdout).toBe("  api token: [REDACTED:STRIPE_KEY]");
+  });
   test("--check counts and never prints a value", () => {
     expect(run(["--check", "--enable=pii"])).toEqual({ code: 1, stdout: "DB_URL 1\nEMAIL 1\n", stderr: "" });
     expect(run(["--check"], { input: "hello\n" })).toEqual({ code: 0, stdout: "", stderr: "" });

@@ -114,6 +114,33 @@ describe("provider tokens", () => {
   });
 });
 
+describe("Blood test replay tokens", () => {
+  const tokens = [
+    "bt1_10_water_fall_505_0_1_3884",
+    "bt1_8_property_6402547591711310993_8510840093973378773",
+    "bt1_32_p.tests.random furnaces light up_0",
+    "bt1_25_p.tests.seeded tape fails_0_0_30",
+  ];
+  test.each(tokens)("%s stays readable", (token) => {
+    const texts = [
+      "  replay token: " + token,
+      "token=" + token,
+      "TOKEN=" + token,
+      "api_key: " + token,
+      "password: " + token + ".",
+      '{"replay_token":"' + token + '"}',
+      "rerun: blood test --replay '" + token + "' --engine vm",
+    ];
+    for (const text of texts) expect(both(text)).toEqual([text, text]);
+  });
+  test("a secret dressed as one stays hidden", () => {
+    const secret = fake(32);
+    for (const value of ["bt1_" + secret, tokens[0] + secret, "bt1_32_" + secret + "_505_0"]) {
+      expect(both("token: " + value)).toEqual(["token: [REDACTED:TOKEN]", "token: [REDACTED:TOKEN]"]);
+    }
+  });
+});
+
 describe("connection URLs", () => {
   const password = fake(24);
   test.each([

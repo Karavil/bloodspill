@@ -10,7 +10,7 @@ For people who write an adapter or a script around `bloodspill`. The [README](..
 | `bloodspill --check` | stdin | One `LABEL count` line for each type, never a value | 0 clean, 1 something to hide |
 | `bloodspill --json` | stdin | `{"redacted":string,"changed":boolean,"counts":{LABEL:number}}` and a newline | 0 |
 | `bloodspill exec [options] SHELL [ARGS]` | Script on file descriptor 3 | The shell's stdout and stderr, redacted | The shell's |
-| `bloodspill --version` | None | `bloodspill 0.2.0` | 0 |
+| `bloodspill --version` | None | `bloodspill 0.2.1` | 0 |
 | `bloodspill --help` | None | Usage and categories | 0 |
 
 `bloodspill attach` is internal to the Capy plugin and can change.

@@ -1,6 +1,6 @@
 Package {
     name: "bloodspill"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bloodspill.main"
     ffi: Ffi {
         symbols: [

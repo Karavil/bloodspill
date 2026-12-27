@@ -464,7 +464,7 @@ pub fn Neural.hide(mut n: Neural, t: [u8], categories: u32, mut s: Sink) {
             found.sort_by { a, b => a.from.cmp(b.from) }
         }
         for span in found {
-            if span.from >= s.copied && !is_in_mark(t, span.from, span.to) { s.hide(t, span.from, span.to, CLASS_LABELS[span.class]) }
+            if span.from >= s.copied && !is_in_mark(t, span.from, span.to) && !is_in_replay_token(t, span.from, span.to) { s.hide(t, span.from, span.to, CLASS_LABELS[span.class]) }
         }
     }
     n.model = .Some(move m)

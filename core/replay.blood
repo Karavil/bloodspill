@@ -1,0 +1,61 @@
+namespace bloodspill
+
+/// The longest test name that a replay token holds here.
+const MAX_NAME: u64 = 256
+
+/// A run of this many random letters and digits is a secret, not part of a test name.
+const LEAST_RANDOM_RUN: u64 = 20
+
+priv fn skip_digits(t: [u8], from: u64) -> u64 {
+    let i = from
+    while i < t.len() && is_digit(t[i]) { i += 1 }
+    i
+}
+
+priv fn is_test_name(name: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..=name.len() {
+        if i == name.len() || !is_alnum(name[i]) {
+            if i < name.len() && name[i] == '\n' { return false }
+            if i - from >= LEAST_RANDOM_RUN && is_random(name[from..i]) { return false }
+            from = i + 1
+        }
+    }
+    true
+}
+
+/// The end of the Blood test replay token at "at", as in "bt1_10_water_fall_505_0_1_3884", or NONE.
+/// Its parts are the length of the test name, the name, the seed, and the draws.
+pub fn match_replay_token(t: [u8], at: u64) -> u64 {
+    if !has_at(t, at, "bt1_") || !starts_token(t, at) { return NONE }
+    let i = at + 4
+    let size: u64 = 0
+    while i < t.len() && is_digit(t[i]) && size <= MAX_NAME {
+        size = size * 10 + (t[i] - '0').to_u64()
+        i += 1
+    }
+    if i == at + 4 || size > MAX_NAME || i + size + 1 >= t.len() || t[i] != '_' { return NONE }
+    let name = i + 1
+    i = name + size
+    if !is_test_name(t[name..i]) { return NONE }
+    let end = NONE
+    while i + 1 < t.len() && t[i] == '_' && is_digit(t[i + 1]) {
+        i = skip_digits(t, i + 1)
+        end = i
+    }
+    // A "." or ":" that ends a sentence.
+    if end != NONE && end < t.len() && (t[end] == '.' || t[end] == ':') && (end + 1 == t.len() || !is_alnum(t[end + 1])) { end += 1 }
+    end
+}
+
+/// Whether t[from..to] is part of a replay token. A word such as "token" before one does not make
+/// it a secret.
+pub fn is_in_replay_token(t: [u8], from: u64, to: u64) -> bool {
+    let reach = MAX_NAME + 16
+    let least = if from > reach { from - reach } else { 0 }
+    for at in least..=from {
+        let end = match_replay_token(t, at)
+        if end != NONE && to <= end { return true }
+    }
+    false
+}

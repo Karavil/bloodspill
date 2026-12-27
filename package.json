@@ -1,6 +1,6 @@
 {
   "name": "bloodspill",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Hides secrets in shell output before a coding agent sees them.",
   "license": "MIT",
   "author": "Alp Karavil",

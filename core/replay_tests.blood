@@ -1,0 +1,40 @@
+namespace bloodspill
+
+const SHORT: str = "bt1_10_water_fall_505_0_1_3884"
+const LONG: str = "bt1_8_property_6402547591711310993_8510840093973378773"
+const MANY_DRAWS: str = "bt1_10_water_fall_505_0_4_4_1_0_3_3_3_3_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0"
+const SPACED: str = "bt1_32_p.tests.random furnaces light up_0"
+
+priv fn redact_with_network(text: str) -> str {
+    let r = Redactor.new(Settings.new(), KnownSecrets.new())
+    r.neural = .Some(Neural.new(std.bytes.Bytes.new(), .None))
+    r.redact(text)
+    r.text.to_str() ?? "not text"
+}
+
+test "a replay token ends after its draws, or after the period that ends its sentence" {
+    for token in [SHORT, LONG, MANY_DRAWS, SPACED] {
+        assert match_replay_token(token, 0) == token.len()
+        assert match_replay_token("$token.", 0) == token.len() + 1
+    }
+    for other in ["bt1_water_fall_505_0", "bt1_10_water_fall", "bt1_10_water_fall_", "bt1_9_water_fall_505", "bt1_999_water_fall_505", "xbt1_1_a_0"] {
+        assert match_replay_token(other, 0) == NONE
+    }
+}
+
+test "replay tokens stay readable to the rules and the network" {
+    for each in [SHORT, LONG, MANY_DRAWS, SPACED] {
+        let token = each.clone()
+        for text in [token.clone(), "  replay token: $token", "token=$token", "api_key: $token", "password: $token", "{\"replay_token\":\"$token\"}"] {
+            assert redact_with_network(text) == text
+        }
+    }
+}
+
+test "a secret dressed as a replay token stays hidden" {
+    let random = "9fQ2xLm8Rk3vTz7pWq4nBs6yHd1Jc5ab"
+    assert redact_with_network("token: bt1_$random") == "token: [REDACTED:TOKEN]"
+    assert redact_with_network("token: $SHORT$random") == "token: [REDACTED:TOKEN]"
+    assert redact_with_network("api_key: bt1_32_${random}_505_0") == "api_key: [REDACTED:API_KEY]"
+    assert redact_with_network("  password: correct-horse-battery-99") == "  password: [REDACTED:PASSWORD]"
+}
