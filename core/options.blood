@@ -15,6 +15,9 @@ pub struct Options {
     disable: u32 = 0
     categories: Option<u32> = .None
     without_model: bool = false
+    redact_mode: Option<RedactMode> = .None
+    session: Option<str> = .None
+    session_key_file: Option<str> = .None
     rest: Vec<std.bytes.Bytes> = []
 }
 
@@ -42,11 +45,15 @@ pub fn read_options(arguments: Vec<std.bytes.Bytes>) -> Options fails { BadOptio
             o.mode = .Json
         } else if std.bytes.eq(argument, "--no-model") {
             o.without_model = true
+        } else if std.bytes.eq(argument, "--pseudonym") {
+            o.redact_mode = .Some(.Pseudonym)
+        } else if std.bytes.eq(argument, "--no-pseudonym") {
+            o.redact_mode = .Some(.Plain)
         } else if std.bytes.eq(argument, "--version") || std.bytes.eq(argument, "-V") {
             o.mode = .Version
         } else if std.bytes.eq(argument, "--help") || std.bytes.eq(argument, "-h") {
             o.mode = .Help
-        } else if std.bytes.eq(name, "--config") || std.bytes.eq(name, "--enable") || std.bytes.eq(name, "--disable") || std.bytes.eq(name, "--categories") {
+        } else if std.bytes.eq(name, "--config") || std.bytes.eq(name, "--enable") || std.bytes.eq(name, "--disable") || std.bytes.eq(name, "--categories") || std.bytes.eq(name, "--session") || std.bytes.eq(name, "--session-key-file") {
             let shown = std.bytes.to_str(name) ?? ""
             let value = argument[std.num.min(equals + 1, argument.len())..]
             if equals == argument.len() {
@@ -56,6 +63,10 @@ pub fn read_options(arguments: Vec<std.bytes.Bytes>) -> Options fails { BadOptio
             }
             if std.bytes.eq(name, "--config") {
                 o.config = .Some(std.bytes.to_str(value) ?? "")
+            } else if std.bytes.eq(name, "--session") {
+                o.session = .Some(std.bytes.to_str(value) ?? "")
+            } else if std.bytes.eq(name, "--session-key-file") {
+                o.session_key_file = .Some(std.bytes.to_str(value) ?? "")
             } else {
                 let bits = try { read_categories(value)? } catch { BadConfig { reason, .. } => fail BadOption { reason: "$shown: $reason" } }
                 if std.bytes.eq(name, "--enable") {
@@ -151,5 +162,12 @@ pub fn load_settings(o: Options, environment: Vec<std.bytes.Bytes>) -> Loaded ne
     l.settings.apply(0, disable)
     if o.categories is .Some(bits) { l.settings.categories = bits }
     l.settings.apply(o.enable, o.disable)
+    let env_pseudo = read_variable(environment, "BLOODSPILL_PSEUDONYM")
+    if std.bytes.eq(env_pseudo, "1") {
+        l.settings.redact.mode = .Pseudonym
+    } else if std.bytes.eq(env_pseudo, "0") {
+        l.settings.redact.mode = .Plain
+    }
+    if o.redact_mode is .Some(mode) { l.settings.redact.mode = mode }
     l
 }

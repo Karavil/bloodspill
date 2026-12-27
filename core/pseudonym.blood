@@ -1,0 +1,297 @@
+namespace bloodspill
+
+pub const SESSION_KEY_LEN: u64 = 32
+const MAX_KEY_FILE: u64 = 4096
+const SESSION_KEY_MODE: u32 = 384
+const SESSION_DIR_MODE: u32 = 448
+
+/// How redacted placeholders are formatted.
+@derive(Copy, Eq)
+pub enum RedactMode { Plain, Pseudonym }
+
+/// Controls whether redacted values carry a session-keyed pseudonym tag.
+pub struct RedactSettings {
+    mode: RedactMode = .Plain
+    key_file: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Session-keyed HMAC-SHA256 tagger. Only present when pseudonym mode is enabled.
+@derive(Copy)
+pub struct Pseudonymizer {
+    key: [u8; 32]
+}
+
+pub fn Pseudonymizer.new(key: [u8; 32]) -> Pseudonymizer {
+    Pseudonymizer { key: key }
+}
+
+/// Parses a raw or hex-encoded session key (64 hex chars -> 32 raw bytes; otherwise trimmed bytes hashed with SHA-256 into 32 bytes).
+pub fn derive_key_bytes(raw: [u8]) -> Option<[u8; 32]> {
+    let trimmed = trim_ascii_whitespace(raw)
+    if trimmed.len() == 0 { return .None }
+    if parse_hex_32(trimmed) is .Some(hex_key) { return .Some(hex_key) }
+    if trimmed.len() == 32 && has_non_printable(trimmed) {
+        let out: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { out[i] = trimmed[i] }
+        return .Some(out)
+    }
+    .Some(std.crypto.sha256(trimmed))
+}
+
+priv fn has_non_printable(b: [u8]) -> bool {
+    for c in b {
+        if c < 32 || c > 126 { return true }
+    }
+    false
+}
+
+priv fn trim_ascii_whitespace(v: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = v.len()
+    while from < to && is_space(v[from]) { from += 1 }
+    while to > from && is_space(v[to - 1]) { to -= 1 }
+    v[from..to]
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let lo = c | 32
+    if lo >= 'a' && lo <= 'f' { return lo - 'a' + 10 }
+    255
+}
+
+priv fn parse_hex_32(v: [u8]) -> Option<[u8; 32]> {
+    if v.len() != 64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let hi = hex_nibble(v[i * 2])
+        let lo = hex_nibble(v[i * 2 + 1])
+        if hi == 255 || lo == 255 { return .None }
+        out[i] = (hi << 4) | lo
+    }
+    .Some(out)
+}
+
+/// Encodes 32 raw bytes as 64 lowercase hex characters plus trailing newline.
+pub fn encode_hex_key(key: [u8; 32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(65)
+    for i in 0..32u64 { out.push_hex(key[i].to_u64(), 2, .Lower) }
+    out.push_byte('\n')
+    out
+}
+
+/// Normalizes a redacted value according to its label before HMAC so equivalent spellings match.
+pub fn normalize_for_pseudonym(label: [u8], value: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let trimmed = trim_ascii_whitespace(value)
+    if std.bytes.eq(label, "EMAIL") || std.bytes.eq(label, "IP_ADDRESS") {
+        for c in trimmed { out.push_byte(to_lower(c)) }
+        return
+    }
+    if std.bytes.eq(label, "SSN") || std.bytes.eq(label, "CREDIT_CARD") {
+        for c in trimmed {
+            if is_digit(c) { out.push_byte(c) }
+        }
+        return
+    }
+    if std.bytes.eq(label, "PHONE") {
+        let digits = std.bytes.Bytes.with_capacity(16)
+        for c in trimmed {
+            if is_digit(c) { digits.push_byte(c) }
+        }
+        if digits.len() == 10 && digits.byte(0) >= '2' && digits.byte(3) >= '2' {
+            out.push_byte('1')
+        }
+        out.push_bytes(digits)
+        return
+    }
+    if std.bytes.eq(label, "PII") {
+        let in_space = false
+        for c in trimmed {
+            if is_space(c) {
+                if !in_space {
+                    out.push_byte(' ')
+                    in_space = true
+                }
+            } else {
+                out.push_byte(to_lower(c))
+                in_space = false
+            }
+        }
+        return
+    }
+    out.push_bytes(trimmed)
+}
+
+/// Appends `#xxxxxxxx` (8 lowercase hex chars, 32 bits of HMAC-SHA256(key, label || 0x00 || normalized)) to `out`.
+pub fn Pseudonymizer.push_tag(p: Pseudonymizer, label: [u8], value: [u8], mut out: std.bytes.Bytes) {
+    let norm = std.bytes.Bytes.with_capacity(value.len() + 2)
+    normalize_for_pseudonym(label, value, mut norm)
+    let msg = std.bytes.Bytes.with_capacity(label.len() + 1 + norm.len())
+    msg.push_bytes(label)
+    msg.push_byte(0)
+    msg.push_bytes(norm)
+    let mac = std.crypto.hmac_sha256(p.key, msg)
+    out.push_byte('#')
+    for i in 0..4u64 { out.push_hex(mac[i].to_u64(), 2, .Lower) }
+}
+
+/// Generates 32 cryptographic random bytes from the OS.
+pub fn random_session_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(SESSION_KEY_LEN)?
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = bytes[i] }
+    key
+}
+
+/// Sanitizes a session identifier into a safe 32-hex-char filename slug.
+pub fn session_slug(session_id: [u8]) -> str {
+    let digest = std.crypto.sha256(session_id)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16u64 { out.push_hex(digest[i].to_u64(), 2, .Lower) }
+    out.to_str() ?? "session"
+}
+
+/// Returns the default session key file path for a session ID under XDG_CACHE_HOME or HOME/.cache.
+pub fn default_session_key_path(environment: Vec<std.bytes.Bytes>, session_id: [u8]) -> str {
+    let base = std.bytes.to_str(read_variable(environment, "XDG_CACHE_HOME")) ?? ""
+    if base == "" {
+        let home = std.bytes.to_str(read_variable(environment, "HOME")) ?? ""
+        base = if home != "" { "$home/.cache" } else { "/tmp" }
+    }
+    let slug = session_slug(session_id)
+    "$base/bloodspill/sessions/$slug.key"
+}
+
+priv fn ensure_parent_dirs(path: str) needs { std.sys.Fs } {
+    let b: [u8] = path
+    let last = b.len()
+    while last > 0 && b[last - 1] != '/' { last -= 1 }
+    if last <= 1 { return }
+    let parent = std.bytes.to_str(b[..last - 1]) ?? ""
+    if parent == "" { return }
+    let cur = "".clone()
+    let i: u64 = 0
+    while i < parent.len() {
+        let start = i
+        while i < parent.len() && parent.byte(i) != '/' { i += 1 }
+        if i > start {
+            cur.push(parent[start..i])
+            let is_final = i == parent.len()
+            let mode: u32 = if is_final { SESSION_DIR_MODE } else { 493 }
+            let exists = std.sys.Fs.exists(cur) ?? false
+            if !exists {
+                let _ = try std.sys.Fs.create_dir_mode(cur, mode)
+            }
+        }
+        if i < parent.len() && parent.byte(i) == '/' {
+            cur.push("/")
+            i += 1
+        }
+    }
+}
+
+/// Reads an existing session key file without following a symlink, or returns None if missing.
+priv fn read_key_file(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { BadOption } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_KEY_FILE)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .None }
+            fail BadOption { reason: "cannot read session key file $path" }
+        },
+    }
+    let .Some(key) = derive_key_bytes(bytes) else { fail BadOption { reason: "session key file $path is empty" } }
+    .Some(key)
+}
+
+priv fn expand_home_path(path: str, environment: Vec<std.bytes.Bytes>) -> str {
+    if has_at(path, 0, "~/") {
+        let home = std.bytes.to_str(read_variable(environment, "HOME")) ?? ""
+        if home != "" {
+            let rest = path[1..]
+            return "$home$rest"
+        }
+    }
+    path.clone()
+}
+
+/// Atomically creates `path` with mode 0600 containing a random 32-byte key (hex-encoded), or reads
+/// the winner's key if another process created it concurrently.
+pub fn load_or_create_session_key_file(path: str) -> [u8; 32] needs { System, std.sys.Fs, std.sys.Random } fails { std.os.Errno, BadOption } {
+    if read_key_file(path)? is .Some(existing) { return existing }
+    ensure_parent_dirs(path)
+    let key = random_session_key()?
+    let content = encode_hex_key(key)
+    let nonce = std.sys.Random.bytes(8)?
+    let suffix = std.bytes.Bytes.with_capacity(16)
+    for i in 0..8u64 { suffix.push_hex(nonce[i].to_u64(), 2, .Lower) }
+    let suffix_str = suffix.to_str() ?? "0"
+    let pid = System.getpid()
+    let temp_path = "$path.tmp.$pid.$suffix_str"
+    let linked = provide { std.mem.Arena } {
+        let c_temp = try { std.ffi.CStr.from_bytes(temp_path)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        let c_path = try { std.ffi.CStr.from_bytes(path)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let raw_fd = System.open(c_temp, flags, SESSION_KEY_MODE)?
+        let _ = try System.fchmod(raw_fd, SESSION_KEY_MODE)
+        let ok = write_all(raw_fd, content)
+        let _ = System.close(raw_fd)
+        if !ok {
+            let _ = try System.unlink(c_temp)
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let res = try {
+            let _ = System.link(c_temp, c_path)?
+            true
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST {
+                    false
+                } else {
+                    let _ = try System.unlink(c_temp)
+                    fail std.os.Errno { code: code }
+                }
+            },
+        }
+        let _ = try System.unlink(c_temp)
+        res
+    }
+    if linked { return key }
+    if read_key_file(path)? is .Some(winner) { return winner }
+    fail BadOption { reason: "cannot read session key file $path" }
+}
+
+/// Resolves the session key for pseudonym mode according to precedence:
+/// 1. Explicit `--session-key-file` / `BLOODSPILL_SESSION_KEY_FILE` / `[redact] key_file`
+/// 2. Explicit `BLOODSPILL_SESSION_KEY`
+/// 3. `--session` / `BLOODSPILL_SESSION` (derived key file under XDG_CACHE_HOME/bloodspill/sessions/)
+/// 4. Ephemeral per-process CSPRNG key
+pub fn resolve_pseudonymizer(o: Options, settings: Settings, environment: Vec<std.bytes.Bytes>) -> Option<Pseudonymizer> needs { System, std.sys.Fs, std.sys.Random } fails { std.os.Errno, BadOption } {
+    if settings.redact.mode != .Pseudonym { return .None }
+    let key_file = match o.session_key_file {
+        .Some(path) => path.clone(),
+        .None => {
+            let env_file = std.bytes.to_str(read_variable(environment, "BLOODSPILL_SESSION_KEY_FILE")) ?? ""
+            if env_file != "" { env_file } else { settings.redact.key_file.to_str() ?? "" }
+        },
+    }
+    if key_file != "" {
+        let resolved_path = expand_home_path(key_file, environment)
+        let key = load_or_create_session_key_file(resolved_path)?
+        return .Some(Pseudonymizer.new(key))
+    }
+    let env_key = read_variable(environment, "BLOODSPILL_SESSION_KEY")
+    if env_key.len() > 0 {
+        let .Some(key) = derive_key_bytes(env_key) else { fail BadOption { reason: "BLOODSPILL_SESSION_KEY cannot be empty or whitespace" } }
+        return .Some(Pseudonymizer.new(key))
+    }
+    let session_id = match o.session {
+        .Some(id) => id.clone(),
+        .None => std.bytes.to_str(read_variable(environment, "BLOODSPILL_SESSION")) ?? ""
+    }
+    if session_id != "" {
+        let path = default_session_key_path(environment, session_id)
+        let key = load_or_create_session_key_file(path)?
+        return .Some(Pseudonymizer.new(key))
+    }
+    .Some(Pseudonymizer.new(random_session_key()?))
+}

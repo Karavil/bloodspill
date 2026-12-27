@@ -94,7 +94,7 @@ test "config mistakes name the line" {
     assert redact_with("enable = 'pii'", "") == "line 1: this value must be a list of strings, such as [\"a\", \"b\"]"
     assert redact_with("[[rule]]\nlabel = 'A'\n", "") == "line 1: this rule needs a pattern or values"
     assert redact_with("[[rule]]\nlabel = 'A'\npattern = '(a'", "") == "line 3: the pattern is wrong at character 1: a ( has no closing )"
-    assert redact_with("[rules]", "") == "line 1: this section is unknown. The sections are [allow], [ip], [model], and [[rule]]"
+    assert redact_with("[rules]", "") == "line 1: this section is unknown. The sections are [allow], [ip], [model], [redact], and [[rule]]"
     assert redact_with("enable = [] x", "") == "line 1: there is extra text after the value"
 }
 

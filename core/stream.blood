@@ -9,9 +9,9 @@ priv enum KeyState { Outside, Header, Body }
 
 /// One byte stream on its way through a redactor. Complete lines go out at once. An unfinished
 /// line waits, because the rest of a secret can still arrive in the next chunk.
-pub struct Stream { partial: std.bytes.Bytes, state: KeyState, plain: std.bytes.Bytes }
+pub struct Stream { partial: std.bytes.Bytes, state: KeyState, plain: std.bytes.Bytes, key_body: std.bytes.Bytes }
 
-pub fn Stream.new() -> Stream { Stream { partial: std.bytes.Bytes.new(), state: .Outside, plain: std.bytes.Bytes.new() } }
+pub fn Stream.new() -> Stream { Stream { partial: std.bytes.Bytes.new(), state: .Outside, plain: std.bytes.Bytes.new(), key_body: std.bytes.Bytes.new() } }
 
 /// Takes the next chunk and appends what can go out.
 pub fn Stream.push(mut s: Stream, chunk: [u8], mut r: Redactor, mut out: std.bytes.Bytes) {
@@ -26,9 +26,19 @@ pub fn Stream.push(mut s: Stream, chunk: [u8], mut r: Redactor, mut out: std.byt
     if s.partial.len() > MAX_PARTIAL { s.release_long(mut r, mut out) }
 }
 
+/// Flushes a buffered multiline private key body as `[REDACTED:PRIVATE_KEY#xxxxxxxx]\n` in pseudonym mode.
+priv fn Stream.flush_key_body(mut s: Stream, mut r: Redactor, mut out: std.bytes.Bytes) {
+    if s.key_body.len() == 0 { return }
+    r.sink.push_mark(KEY_LABEL, s.key_body, mut out)
+    out.push_byte('\n')
+    if r.sink.counts { r.sink.tally(KEY_LABEL) }
+    s.key_body.clear()
+}
+
 /// Redacts the rest, at the end of the stream.
 pub fn Stream.finish(mut s: Stream, mut r: Redactor, mut out: std.bytes.Bytes) {
     s.redact_lines(s.partial.len(), mut r, mut out)
+    s.flush_key_body(mut r, mut out)
     s.partial.clear()
 }
 
@@ -98,6 +108,7 @@ pub fn Stream.redact_lines(mut s: Stream, to: u64, mut r: Redactor, mut out: std
         let line = s.partial.view_range(from, end)
         from = end
         if s.state == .Outside || !is_hidden_line(line, s.state) {
+            if s.state == .Body { s.flush_key_body(mut r, mut out) }
             s.plain.push_bytes(line)
             s.state = if opens_key(line) { .Header } else { .Outside }
         } else if s.state == .Header && is_key_header(line) {
@@ -107,9 +118,12 @@ pub fn Stream.redact_lines(mut s: Stream, to: u64, mut r: Redactor, mut out: std
                 r.redact(s.plain)
                 out.push_bytes(r.text)
                 s.plain.clear()
-                out.push_str("[REDACTED:PRIVATE_KEY]\n")
-                if r.sink.counts { r.sink.tally(KEY_LABEL) }
+                if r.sink.pseudonym is .None {
+                    out.push_str("[REDACTED:PRIVATE_KEY]\n")
+                    if r.sink.counts { r.sink.tally(KEY_LABEL) }
+                }
             }
+            if r.sink.pseudonym is .Some(_) && s.key_body.len() < 65536 { s.key_body.push_bytes(line) }
             s.state = .Body
         }
     }

@@ -2,7 +2,7 @@
 
 # bloodspill
 
-Replaces secrets and personal data in shell and tool output with `[REDACTED:TYPE]` before a coding agent sees them. One 418 KB static binary combining deterministic rules with a 19 KB int8 neural network, no runtime dependencies, adding ~2 ms to a command.
+Replaces secrets and personal data in shell and tool output with `[REDACTED:TYPE]` (or session-keyed `[REDACTED:TYPE#a3f9c210]` pseudonyms) before a coding agent sees them. One 446 KB static binary combining deterministic rules with a 19 KB int8 neural network, no runtime dependencies, adding ~2 ms to a command.
 
 ```console
 $ cat deploy.log | bloodspill
@@ -27,11 +27,11 @@ Open [this link](https://capy.ai/settings/mcp?github=https://github.com/Karavil/
 Required on `PATH` for Claude Code, Codex, OpenCode, and Pi. Runs on x86-64 Linux.
 
 ```bash
-base=https://github.com/Karavil/bloodspill/releases/download/v0.2.1
-curl -fsSLO "$base/bloodspill-0.2.1-linux-x86_64"
-curl -fsSLO "$base/bloodspill-0.2.1-linux-x86_64.sha256"
-sha256sum -c bloodspill-0.2.1-linux-x86_64.sha256
-install -Dm755 bloodspill-0.2.1-linux-x86_64 ~/.local/bin/bloodspill
+base=https://github.com/Karavil/bloodspill/releases/download/v0.3.0
+curl -fsSLO "$base/bloodspill-0.3.0-linux-x86_64"
+curl -fsSLO "$base/bloodspill-0.3.0-linux-x86_64.sha256"
+sha256sum -c bloodspill-0.3.0-linux-x86_64.sha256
+install -Dm755 bloodspill-0.3.0-linux-x86_64 ~/.local/bin/bloodspill
 bloodspill --version
 ```
 
@@ -105,6 +105,9 @@ One config covers every agent: `~/.config/bloodspill/config.toml`, layered with 
 ```toml
 enable = ["pii.email", "pii.phone"]
 
+[redact]
+mode = "pseudonym"   # emits [REDACTED:EMAIL#a3f9c210] across commands in the same session
+
 [allow]
 domains = ["example.org"]
 
@@ -113,7 +116,7 @@ label = "ORDER"
 pattern = 'ORD-\d{6}'
 ```
 
-Full TOML schema, custom regex subset, precedence, and CLI flags: [docs/CONFIGURE.md](docs/CONFIGURE.md) and [docs/CLI.md](docs/CLI.md).
+With `[redact] mode = "pseudonym"` (or `--pseudonym`), identical values receive the same session-keyed HMAC-SHA256 tag across separate commands and tool calls in one session, and fresh tags in every new session. Default mode stays `[REDACTED:TYPE]` with no session key files written. Full TOML schema, pseudonym normalization, precedence, and CLI flags: [docs/CONFIGURE.md](docs/CONFIGURE.md) and [docs/CLI.md](docs/CLI.md).
 
 ## Docs
 

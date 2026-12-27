@@ -1,6 +1,6 @@
 {
   "name": "pi-bloodspill",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Redacts secrets, and optionally personal data, from Pi tool output before the model reads it.",
   "type": "module",
   "keywords": [

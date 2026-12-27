@@ -3,6 +3,7 @@ import { closeSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { loadKnownSecrets } from "./known-secrets.ts";
+import { resolveFallbackSessionKey } from "./pseudonym.ts";
 import { createRedactor, type Redact } from "./redact.ts";
 import { RedactingStream } from "./redacting-stream.ts";
 
@@ -33,8 +34,8 @@ function usesProfileFunction(command: string, functions: string): boolean {
   return (command.match(/[A-Za-z_][\w-]*/g) ?? []).some((word) => names.has(word));
 }
 
-function pipeRedacted(source: Readable, target: Writable, redact: Redact) {
-  const stream = new RedactingStream(redact);
+function pipeRedacted(source: Readable, target: Writable, redact: Redact, pseudonymKey?: Buffer) {
+  const stream = new RedactingStream(redact, pseudonymKey);
   let idle: NodeJS.Timeout | undefined;
   let isDone = false;
   let reportDone: () => void = () => {};
@@ -76,17 +77,20 @@ function exitLike(code: number | null, signal: NodeJS.Signals | null): void {
 }
 
 function run(): void {
-  const [shell = "/bin/bash", hadNodeOptions = "", nodeOptions = "", functions = ""] =
+  const [shell = "/bin/bash", hadNodeOptions = "", nodeOptions = "", functions = "", session = ""] =
     process.argv.slice(2);
   const command = readCommand();
   const environment = restoreEnvironment(hadNodeOptions === "set", nodeOptions);
-  const redact = createRedactor(loadKnownSecrets(environment));
+  const pseudonymKey = resolveFallbackSessionKey(environment, { session: session || undefined });
+  const redact = createRedactor(loadKnownSecrets(environment), { pseudonymKey });
+  const childEnv = { ...environment };
+  delete childEnv.BLOODSPILL_SESSION_KEY;
   const child = spawn(shell, [usesProfileFunction(command, functions) ? "-lc" : "-c", command], {
-    env: environment,
+    env: childEnv,
     stdio: ["inherit", "pipe", "pipe"],
   });
-  const output = pipeRedacted(child.stdout, process.stdout, redact);
-  const errors = pipeRedacted(child.stderr, process.stderr, redact);
+  const output = pipeRedacted(child.stdout, process.stdout, redact, pseudonymKey);
+  const errors = pipeRedacted(child.stderr, process.stderr, redact, pseudonymKey);
 
   for (const signal of FORWARDED) {
     process.on(signal, () => {

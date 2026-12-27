@@ -10,7 +10,7 @@ export default definePlugin({
       run() {
         return {
           context:
-            "Secrets in bash output are replaced with [REDACTED:TYPE]. Only when a task needs the raw value, start that bash command with BLOODSPILL_UNHIDE=1.",
+            "Secrets in bash output are replaced with [REDACTED:TYPE] (or [REDACTED:TYPE#hash] when pseudonym mode is enabled, where matching hashes denote the same underlying value within this session). Only when a task needs the raw value, start that bash command with BLOODSPILL_UNHIDE=1.",
         };
       },
     },

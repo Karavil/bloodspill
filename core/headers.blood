@@ -1,6 +1,6 @@
 namespace bloodspill
 
-pub const AWS_ID_LABEL: str = "[REDACTED:AWS_ACCESS_KEY_ID]"
+pub const AWS_ID_LABEL: str = "[REDACTED:AWS_ACCESS_KEY_ID"
 const COOKIE_ATTRIBUTES: str = "path domain expires max-age samesite priority"
 
 @inline
@@ -25,8 +25,10 @@ pub fn hide_aws_secrets(t: [u8], mut s: Sink) {
     let at = find(t, 0, AWS_ID_LABEL)
     while at != NONE {
         let next = at + 1
-        let from = at + AWS_ID_LABEL.len()
-        for k in from..=from + 60 {
+        let close = std.bytes.find_byte(t, at + AWS_ID_LABEL.len(), std.num.min(t.len(), at + AWS_ID_LABEL.len() + 16), ']')
+        if close < t.len() && t[close] == ']' {
+            let from = close + 1
+            for k in from..=from + 60 {
             if k >= t.len() { break }
             let c = t[k]
             if is_space(c) || c == '"' || c == '\'' || c == ',' || c == ':' || c == '=' {
@@ -38,7 +40,8 @@ pub fn hide_aws_secrets(t: [u8], mut s: Sink) {
                     break
                 }
             }
-            if c == '\n' { break }
+                if c == '\n' { break }
+            }
         }
         at = find(t, next, AWS_ID_LABEL)
     }

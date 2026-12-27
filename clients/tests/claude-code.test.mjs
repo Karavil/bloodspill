@@ -74,7 +74,7 @@ test("without a session start hook, the command carries the guard itself", () =>
   const event = { session_id: "late", tool_name: "Bash", tool_input: { command: "echo " + TOKEN } };
   const env = { CLAUDE_PLUGIN_DATA: makeTemporaryDirectory(), CLAUDE_CODE_SESSION_ID: "late" };
   const { command } = runHooks(PLUGIN, "PreToolUse", event, env)[0].output.hookSpecificOutput.updatedInput;
-  assert.match(command, /^\. '.*\/guard\.sh'\necho /);
+  assert.match(command, /^\. '.*\/guard\.sh' 'claude-code:late'\necho /);
   assert.match(run("bash", ["-c", command]).stdout, REDACTED);
 });
 

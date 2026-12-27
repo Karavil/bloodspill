@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,7 @@ const plugin = join(import.meta.dir, "..", "plugin");
 export const scratch = mkdtempSync(join(tmpdir(), "bloodspill-e2e-"));
 export const dataDirectory = join(scratch, "plugin data's dir");
 mkdirSync(dataDirectory);
+process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
 
 /** Some tests need a shell function, and a machine without nvm has none. */
 process.env["BASH_FUNC_nvm%%"] ??= "() { echo nvm; }";
@@ -21,7 +22,7 @@ const exec = (command, args = [], options = {}) => new Promise((resolve) =>
 const input = JSON.parse(await new Response(process.stdin).text());
 if (input.arch) Object.defineProperty(process, "arch", { value: input.arch });
 const event = { tool: "bash", input: { command: input.command } };
-const result = await plugin.hooks.beforeTool.run(event, { pluginDataDir: input.dataDirectory, exec });
+const result = await plugin.hooks.beforeTool.run(event, { pluginDataDir: input.dataDirectory, exec, threadId: input.threadId, rootThreadId: input.rootThreadId });
 console.log(JSON.stringify(result ?? null));
 `;
 
@@ -41,6 +42,8 @@ async function buildHook(): Promise<void> {
       },
     ],
   });
+  mkdirSync(scratch, { recursive: true });
+  mkdirSync(dataDirectory, { recursive: true });
   writeFileSync(join(scratch, "hooks.mjs"), await build.outputs[0]!.text());
   writeFileSync(join(scratch, "driver.mjs"), DRIVER);
 }
@@ -74,18 +77,24 @@ export function runBash(
 
 export type HookResult = { input?: { command: string }; block?: string; context?: string } | null;
 
-export async function callHook(command: string, directory = dataDirectory, arch?: string): Promise<HookResult> {
+export async function callHook(
+  command: string,
+  directory = dataDirectory,
+  arch?: string,
+  session?: { threadId?: string; rootThreadId?: string },
+): Promise<HookResult> {
+  if (!existsSync(join(scratch, "driver.mjs"))) built = undefined;
   await (built ??= buildHook());
   const child = Bun.spawn(["node", join(scratch, "driver.mjs")], {
-    stdin: Buffer.from(JSON.stringify({ command, dataDirectory: directory, arch })),
+    stdin: Buffer.from(JSON.stringify({ command, dataDirectory: directory, arch, ...session })),
     stderr: "inherit",
     env: process.env,
   });
   return JSON.parse(await new Response(child.stdout).text());
 }
 
-export async function wrap(command: string): Promise<string> {
-  const result = await callHook(command);
+export async function wrap(command: string, session?: { threadId?: string; rootThreadId?: string }): Promise<string> {
+  const result = await callHook(command, dataDirectory, undefined, session);
   if (!result?.input) throw new Error("not wrapped: " + JSON.stringify(result));
   return result.input.command;
 }

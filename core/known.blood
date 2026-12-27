@@ -3,7 +3,7 @@ namespace bloodspill
 const SECRET_NAMES: str = "KEY KEYS TOKEN TOKENS SECRET SECRETS PASSWORD PASSWD PASSPHRASE PWD CREDENTIALS DATABASE_URL DSN"
 const PUBLIC_NAME_ENDS: str = "_ID _FILE _PATH _DIR _NAME _ALIAS _HOST _REGION _ARN"
 
-pub struct KnownSecret { label: std.bytes.Bytes, value: std.bytes.Bytes }
+pub struct KnownSecret { label: std.bytes.Bytes, value: std.bytes.Bytes, canonical: std.bytes.Bytes }
 
 /// The secret values this machine holds, in every form in which a command can print them.
 pub struct KnownSecrets { list: Vec<KnownSecret>, starts: Prefilter, groups: Vec<Vec<u64>> }
@@ -61,31 +61,35 @@ priv fn is_distinctive(v: [u8]) -> bool {
     v.len() >= 24 || !is_readable(v)
 }
 
-pub fn KnownSecrets.push(mut k: KnownSecrets, label: [u8], value: [u8]) {
+pub fn KnownSecrets.push_variant(mut k: KnownSecrets, label: [u8], value: [u8], canonical: [u8]) {
     for s in k.list {
         if std.bytes.eq(s.value, value) { return }
     }
-    k.list.push(KnownSecret { label: copy_bytes(label), value: copy_bytes(value) })
+    k.list.push(KnownSecret { label: copy_bytes(label), value: copy_bytes(value), canonical: copy_bytes(canonical) })
+}
+
+pub fn KnownSecrets.push(mut k: KnownSecrets, label: [u8], value: [u8]) {
+    k.push_variant(label, value, value)
 }
 
 /// Adds a value with its JSON, URL-encoded, and base64 forms. A base64 form exists for each
 /// place the value can start in a group of three bytes.
 pub fn KnownSecrets.add(mut k: KnownSecrets, label: [u8], value: [u8]) {
     if !is_distinctive(value) { return }
-    k.push(label, value)
+    k.push_variant(label, value, value)
     let form = std.bytes.Bytes.with_capacity(value.len() * 3)
     push_json_escaped(mut form, value)
-    k.push(label, form)
+    k.push_variant(label, form, value)
     form.clear()
     push_url_encoded(mut form, value)
-    k.push(label, form)
+    k.push_variant(label, form, value)
     for skip in 0..3u64 {
         let size = (value.len() - skip) / 3 * 3
         if size >= 9 {
             for for_url in [false, true] {
                 form.clear()
                 push_base64(mut form, value[skip..skip + size], for_url)
-                k.push(label, form)
+                k.push_variant(label, form, value)
             }
         }
     }
@@ -231,7 +235,7 @@ pub fn KnownSecrets.hide_at(k: KnownSecrets, t: [u8], at: u64, mut s: Sink) -> u
             let value = k.list[i].value.view_of()
             if t.len() - at >= value.len() && std.bytes.eq(t[at..at + value.len()], value) {
                 next = at + value.len()
-                s.hide(t, at, next, k.list[i].label)
+                s.hide_canonical(t, at, next, k.list[i].label, k.list[i].canonical)
                 break
             }
         }
@@ -269,7 +273,7 @@ pub fn KnownSecrets.hide_wrapped(k: KnownSecrets, t: [u8], mut s: Sink, mut scra
                 decode_base64(t[from..i], mut scratch)
                 let end = if t[i - 1] == '\n' { i - 1 } else { i }
                 if k.find_inside(scratch) is .Some(found) {
-                    s.hide(t, from, end, k.list[found].label)
+                    s.hide_canonical(t, from, end, k.list[found].label, k.list[found].canonical)
                 } else if contains(scratch, "PRIVATE KEY-----") {
                     s.hide(t, from, end, KEY_LABEL)
                 }

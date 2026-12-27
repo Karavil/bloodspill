@@ -43,3 +43,4 @@ OpenCode 1 has no such hook, so the plugin adds a first line, `. '<plugin>/lib/g
 - OpenCode 1 does not redact commands that you type with `!`.
 - In OpenCode 2, shell commands on a paired remote machine do not run, because the stand-in shell does not exist there. Start those commands with `BLOODSPILL_UNHIDE=1`, or remove the plugin.
 - PowerShell and cmd output is redacted after the command finishes.
+- In OpenCode 2, if a build omits `sessionID` from `shell.create.before`, the adapter falls back to one pseudonym session ID per OpenCode server process (`opencode:<pid>`).

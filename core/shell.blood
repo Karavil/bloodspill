@@ -62,6 +62,10 @@ pub fn run_redacted(p: Program, mut r: Redactor) -> i32 needs { System, std.sys.
         let _ = System.sigprocmask(SET_MASK, old, mut unused)
         let stderr = 2
         try {
+            provide { std.mem.Arena } {
+                let key_name = try std.ffi.CStr.from_bytes("BLOODSPILL_SESSION_KEY")
+                if key_name is .Ok(name) { let _ = System.unsetenv(name) }
+            }
             let _ = System.dup2(output.write, 1)?
             let _ = System.dup2(errors.write, 2)?
             p.replace()?

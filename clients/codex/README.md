@@ -23,7 +23,7 @@ To remove the plugin, run `codex plugin remove bloodspill@bloodspill`.
 
 | Hook | What it does |
 |---|---|
-| `PreToolUse` for shell commands | Adds a first line, `. '<plugin>/lib/guard.sh'`, which restarts the shell under `bloodspill exec`. The command below it stays as written. |
+| `PreToolUse` for shell commands | Adds a first line, `. '<plugin>/lib/guard.sh' '<session>'`, which restarts the shell under `bloodspill exec --session <session>`. The command below it stays as written. |
 | `PostToolUse` for MCP and local function tools | Replaces a result that holds a secret with redacted text (`continue: false` and `stopReason`). |
 
 ## Rules
@@ -31,7 +31,7 @@ To remove the plugin, run `codex plugin remove bloodspill@bloodspill`.
 Your `forbidden` and `prompt` rules still match, because the command stays as written. An `allow` rule matches only if every part of the script is allowed, and the guard line is a new part. To keep such rules working, allow the line in `~/.codex/rules/default.rules`:
 
 ```python
-prefix_rule(pattern=[".", "/home/you/.codex/plugins/cache/bloodspill/bloodspill/0.2.1/lib/guard.sh"], decision="allow")
+prefix_rule(pattern=[".", "/home/you/.codex/plugins/cache/bloodspill/bloodspill/0.3.0/lib/guard.sh"], decision="allow")
 ```
 
 The path contains the version, so update the rule after an update of the plugin.

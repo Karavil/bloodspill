@@ -2,7 +2,7 @@
 
 Install it from [this link](https://capy.ai/settings/mcp?github=https://github.com/Karavil/bloodspill). The [main README](../README.md) explains the program, its configuration, and the other agents.
 
-Replaces secrets in the output of Capy's `bash` tool with `[REDACTED:TYPE]`. Commands still receive the real values, and files, pipes, and exit codes do not change. It adds about 2 to 3 ms to a command.
+Replaces secrets in the output of Capy's `bash` tool with `[REDACTED:TYPE]` (or session-keyed `[REDACTED:TYPE#xxxxxxxx]` when pseudonym mode is enabled in `~/.config/bloodspill/config.toml`). Commands still receive the real values, and files, pipes, and exit codes do not change. It adds about 2 to 3 ms to a command.
 
 To see raw output, start the command with the flag:
 
@@ -37,7 +37,9 @@ A throwaway password such as `postgres:postgres` stays readable on localhost, a 
 
 Before a command runs, the hook puts one short prefix on its first line. The prefix starts a native redactor beside the shell and moves the shell's output to it. The shell itself stays the same process, so functions, `cd`, and line numbers work as before. If the redactor cannot start, the command does not run.
 
-The program is embedded in the plugin and unpacked once. It runs on x86-64 Linux. Other machines use a JavaScript version, which adds more time, hides secrets only, and does not read the config files.
+When pseudonym mode is enabled in user config, the plugin automatically passes `--session capy:<rootThreadId>` so commands in the same thread (and its subagents) correlate with one random session key, while separate threads get separate keys.
+
+The program is embedded in the plugin and unpacked once. It runs on x86-64 Linux. Other machines use a JavaScript version, which adds more time, hides secrets only, and reads only `[redact]` from `~/.config/bloodspill/config.toml`.
 
 ## What it does not hide
 

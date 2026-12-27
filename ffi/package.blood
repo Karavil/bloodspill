@@ -1,6 +1,6 @@
 Package {
     name: "bloodspill_ffi"
-    version: "0.2.1"
+    version: "0.3.0"
     deps: [Dep { name: "bloodspill", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Fs, .Env, .Stdio] }]
     ffi: Ffi { symbols: ["bs_*"] }
 }

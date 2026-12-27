@@ -5,7 +5,7 @@ import { hasUnhideFlag } from "./unhide-flag.mjs";
 export { hasUnhideFlag };
 
 export const NOTICE =
-  "Secrets in tool output are replaced with [REDACTED:TYPE]. Never write such a placeholder into a file in place of the real value. Only when a task needs the raw value, start that shell command with BLOODSPILL_UNHIDE=1.";
+  "Secrets in tool output are replaced with [REDACTED:TYPE] (or [REDACTED:TYPE#hash] when pseudonym mode is enabled, where matching hashes denote the same underlying value within this session). Never write such a placeholder into a file in place of the real value. Only when a task needs the raw value, start that shell command with BLOODSPILL_UNHIDE=1.";
 
 const GUARD = fileURLToPath(new URL("./guard.sh", import.meta.url));
 const TIMEOUT_MS = 20_000;
@@ -24,21 +24,25 @@ export const isUnhiddenByEnvironment = () =>
  * match it.
  *
  * @param {string} command
+ * @param {string} [session]
  */
-export function guardCommand(command) {
+export function guardCommand(command, session) {
   if (hasUnhideFlag(command)) return command;
-  return ". " + quote(GUARD) + "\n" + command;
+  const arg = session ? " " + quote(session) : "";
+  return ". " + quote(GUARD) + arg + "\n" + command;
 }
 
 /**
  * @param {string} text
  * @param {string | undefined} cwd
+ * @param {string | undefined} session
  * @returns {Promise<string>}
  */
-function redactText(text, cwd) {
+function redactText(text, cwd, session) {
   const binary = process.env.BLOODSPILL_BIN || "bloodspill";
+  const args = session ? ["--redact", "--session", session] : ["--redact"];
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, ["--redact"], { cwd, stdio: ["pipe", "pipe", "ignore"], timeout: TIMEOUT_MS });
+    const child = spawn(binary, args, { cwd, stdio: ["pipe", "pipe", "ignore"], timeout: TIMEOUT_MS });
     /** @type {Buffer[]} */
     const chunks = [];
     child.stdout.on("data", (chunk) => chunks.push(chunk));
@@ -64,14 +68,15 @@ function redactText(text, cwd) {
  *
  * @param {string[]} texts
  * @param {string | undefined} cwd
+ * @param {string | undefined} session
  */
-async function redactTexts(texts, cwd) {
+async function redactTexts(texts, cwd, session) {
   if (!texts.some((text) => text.includes(SEPARATOR))) {
-    const redacted = (await redactText(texts.join(JOINER), cwd)).split(JOINER);
+    const redacted = (await redactText(texts.join(JOINER), cwd, session)).split(JOINER);
     if (redacted.length === texts.length) return redacted;
   }
   const redacted = [];
-  for (const text of texts) redacted.push(await redactText(text, cwd));
+  for (const text of texts) redacted.push(await redactText(text, cwd, session));
   return redacted;
 }
 
@@ -116,9 +121,10 @@ function mapStrings(value, change, key = "") {
  * @template T
  * @param {T} value
  * @param {string} [cwd] where bloodspill looks for .bloodspill.toml
+ * @param {string} [session] stable session id for pseudonym mode correlation
  * @returns {Promise<T>}
  */
-export async function redactValue(value, cwd) {
+export async function redactValue(value, cwd, session) {
   if (isUnhiddenByEnvironment()) return value;
   /** @type {{ text: string, prefix: string }[]} */
   const fields = [];
@@ -130,7 +136,7 @@ export async function redactValue(value, cwd) {
   if (fields.every(({ text }) => text.trim() === "")) return value;
   let replacements;
   try {
-    const redacted = await redactTexts(fields.map(({ text, prefix }) => prefix + text), cwd);
+    const redacted = await redactTexts(fields.map(({ text, prefix }) => prefix + text), cwd, session);
     replacements = redacted.map((text, index) => {
       const { prefix } = fields[index];
       return text.startsWith(prefix) ? text.slice(prefix.length) : text;

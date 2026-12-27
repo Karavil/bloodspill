@@ -1,0 +1,152 @@
+namespace bloodspill
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for c in bytes { out.push_hex(c.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_str(label: str, value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    normalize_for_pseudonym(label, value, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn redact_pseudonym(config: str, text: str, key: [u8; 32]) -> str {
+    let settings = Settings.new()
+    let ok = try {
+        settings.read_config(config, .User)?
+        true
+    } catch { BadConfig { .. } => false }
+    if !ok { return "bad config" }
+    let r = Redactor.new(move settings, KnownSecrets.new())
+    r.sink.pseudonym = .Some(Pseudonymizer.new(key))
+    r.redact(text)
+    r.text.to_str() ?? ""
+}
+
+test "HMAC-SHA256 matches RFC 4231 test vectors 1, 2, 3, and 6" {
+    // RFC 4231 Test Case 1: Key = 0x0b repeated 20 times, Data = "Hi There"
+    let k1: [u8; 20] = [0x0b; 20]
+    assert hex_of(std.crypto.hmac_sha256(k1, "Hi There")) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+    assert hex_of(std.crypto.hmac_sha256("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    // RFC 4231 Test Case 3: Key = 0xaa repeated 20 times, Data = 0xdd repeated 50 times
+    let k3: [u8; 20] = [0xaa; 20]
+    let d3: [u8; 50] = [0xdd; 50]
+    assert hex_of(std.crypto.hmac_sha256(k3, d3)) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+    // RFC 4231 Test Case 6: Key = 0xaa repeated 131 times (> block size), Data = "Test Using Larger Than Block-Size Key - Hash Key First"
+    let k6: [u8; 131] = [0xaa; 131]
+    assert hex_of(std.crypto.hmac_sha256(k6, "Test Using Larger Than Block-Size Key - Hash Key First")) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "pseudonym normalization folds equivalent PII spellings and keeps secrets case-sensitive" {
+    assert normalize_str("EMAIL", "  Alice@School.EDU ") == "alice@school.edu"
+    assert normalize_str("IP_ADDRESS", "2001:DB8::1") == "2001:db8::1"
+    assert normalize_str("SSN", "123-45-6789") == "123456789"
+    assert normalize_str("SSN", "123456789") == "123456789"
+    assert normalize_str("CREDIT_CARD", "4111 1111 1111 1111") == "4111111111111111"
+    assert normalize_str("CREDIT_CARD", "4111-1111-1111-1111") == "4111111111111111"
+    // North American phones normalize 10-digit and +1 / 1- 11-digit forms identically.
+    assert normalize_str("PHONE", "(415) 555-2671") == "14155552671"
+    assert normalize_str("PHONE", "415-555-2671") == "14155552671"
+    assert normalize_str("PHONE", "415.555.2671") == "14155552671"
+    assert normalize_str("PHONE", "+1 415 555 2671") == "14155552671"
+    assert normalize_str("PHONE", "1-415-555-2671") == "14155552671"
+    assert normalize_str("PHONE", "+44 20 7946 0958") == "442079460958"
+    assert normalize_str("PII", "  742   Evergreen\tTerrace  ") == "742 evergreen terrace"
+    // Secrets stay case-sensitive.
+    assert normalize_str("PASSWORD", "AbC123!") == "AbC123!"
+    assert normalize_str("PASSWORD", "abc123!") == "abc123!"
+    assert normalize_str("PASSWORD", "AbC123!") != normalize_str("PASSWORD", "abc123!")
+}
+
+test "pseudonym tags correlate identical values, separate labels, and isolate across keys" {
+    let key_a: [u8; 32] = [0x11; 32]
+    let key_b: [u8; 32] = [0x22; 32]
+    let p_a = Pseudonymizer.new(key_a)
+    let p_b = Pseudonymizer.new(key_b)
+    let t1 = std.bytes.Bytes.new()
+    let t2 = std.bytes.Bytes.new()
+    let t3 = std.bytes.Bytes.new()
+    let t4 = std.bytes.Bytes.new()
+    p_a.push_tag("EMAIL", "Alice@School.edu", mut t1)
+    p_a.push_tag("EMAIL", "alice@school.edu", mut t2)
+    p_a.push_tag("PASSWORD", "alice@school.edu", mut t3)
+    p_b.push_tag("EMAIL", "alice@school.edu", mut t4)
+    assert t1.len() == 9
+    assert t1.byte(0) == '#'
+    assert std.bytes.eq(t1, t2)
+    assert !std.bytes.eq(t1, t3)
+    assert !std.bytes.eq(t1, t4)
+    // End-to-end redaction across different phone/email formats under one session key.
+    let out_a = redact_pseudonym("enable = ['pii']", "Alice@School.edu and alice@school.edu and (415) 555-2671 and +1-415-555-2671", key_a)
+    let out_b = redact_pseudonym("enable = ['pii']", "Alice@School.edu and alice@school.edu and (415) 555-2671 and +1-415-555-2671", key_b)
+    let tag_email = t1.to_str() ?? ""
+    let p_phone = std.bytes.Bytes.new()
+    p_a.push_tag("PHONE", "415-555-2671", mut p_phone)
+    let tag_phone = p_phone.to_str() ?? ""
+    assert out_a == "[REDACTED:EMAIL$tag_email] and [REDACTED:EMAIL$tag_email] and [REDACTED:PHONE$tag_phone] and [REDACTED:PHONE$tag_phone]"
+    assert out_a != out_b
+}
+
+test "project config cannot enable pseudonym mode or set key_file" {
+    for config in ["[redact]\nmode = 'pseudonym'", "[redact]\nkey_file = '/tmp/k'"] {
+        let settings = Settings.new()
+        let result = try settings.read_config(config, .Project)
+        assert result.is_err()
+        assert settings.redact.mode == .Plain
+        assert settings.redact.key_file.len() == 0
+    }
+    let user = Settings.new()
+    let ok = try { user.read_config("[redact]\nmode = 'pseudonym'\nkey_file = '/tmp/session.key'", .User)?; true } catch { BadConfig { .. } => false }
+    assert ok
+    assert user.redact.mode == .Pseudonym
+    assert std.bytes.eq(user.redact.key_file, "/tmp/session.key")
+    let bad = Settings.new()
+    let res = try bad.read_config("[redact]\nmode = 'bogus'", .User)
+    assert res.is_err()
+}
+
+test "known secret encodings share one canonical pseudonym tag" {
+    let key: [u8; 32] = [0x42; 32]
+    let known = KnownSecrets.new()
+    let raw = "opaque secret-token-9f8e7d6c5b4a"
+    known.add("MY_SECRET", raw)
+    known.index()
+    let r = Redactor.new(Settings.new(), move known)
+    r.sink.pseudonym = .Some(Pseudonymizer.new(key))
+    let url = std.bytes.Bytes.new()
+    push_url_encoded(mut url, raw)
+    let url_str = url.to_str() ?? ""
+    r.redact("$raw $url_str")
+    let expected_tag = std.bytes.Bytes.new()
+    Pseudonymizer.new(key).push_tag("MY_SECRET", raw, mut expected_tag)
+    let tag = expected_tag.to_str() ?? ""
+    assert (r.text.to_str() ?? "") == "[REDACTED:MY_SECRET$tag] [REDACTED:MY_SECRET$tag]"
+}
+
+test "derive_key_bytes handles 64-hex and arbitrary strings consistently" {
+    let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"
+    let .Some(k) = derive_key_bytes(hex) else { assert false }
+    assert k[0] == 0x00 && k[1] == 0x11 && k[15] == 0xff && k[31] == 0xff
+    assert derive_key_bytes("   \n\t  ") is .None
+    let .Some(derived) = derive_key_bytes("my-secret-passphrase") else { assert false }
+    assert std.bytes.eq(derived, std.crypto.sha256("my-secret-passphrase"))
+}
+
+test "session key file is created with mode 0600 and reused across calls" {
+    provide { System, std.sys.Host } {
+        let pid = System.getpid()
+        let dir = "/tmp/bloodspill-unit-$pid"
+        let path = "$dir/s1.key"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let k1 = load_or_create_session_key_file(path)?
+        let k2 = load_or_create_session_key_file(path)?
+        assert std.bytes.eq(k1, k2)
+        let st = std.sys.Fs.lstat(path)?
+        assert st.kind == .File
+        assert (st.mode & 0o777u16) == 0o600u16
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

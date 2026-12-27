@@ -81,7 +81,7 @@ bloodspill buffers incomplete lines until a newline arrives, then flushes the re
 bloodspill is written in [Blood](https://github.com/anomalyco/blood), a systems language compiling to native code (pinned to version 0.0.22):
 
 - **~1 ms startup.** Agents run hundreds of short shell commands; starting Node alone adds ~30 ms.
-- **One 418 KB static binary.** Zero external packages: rules, pattern matcher, TOML parser, and SIMD neural inference live in [`core/`](../core/). No ONNX, no Python, no shared libraries.
+- **One 446 KB static binary.** Zero external packages: rules, pattern matcher, TOML parser, HMAC-SHA256 pseudonymizer, and SIMD neural inference live in [`core/`](../core/). No ONNX, no Python, no shared libraries.
 - **No backtracking.** Pattern matching work is strictly bounded, so adversarial output cannot hang a command.
 
 ## Where it wins and where it trades off
@@ -96,7 +96,7 @@ bloodspill is written in [Blood](https://github.com/anomalyco/blood), a systems 
 - **Network-scored lines are slower:** ~0.1 ms per line vs ~1 µs for ordinary lines. Output with a cue word on every line drops to ~8 MB/s.
 - **Filter, not an auditor:** For scanning git history and checking if leaked keys are live, use a dedicated secret scanner.
 - **Trained on synthetic data:** Real-world recall will be lower than the synthetic recall table in [BENCHMARKS.md](../BENCHMARKS.md).
-- **Native binary is x86-64 Linux only:** On other platforms, the Capy plugin falls back to a slower JS implementation in [`fallback/`](../fallback/) that redacts secrets only and ignores config files; other agent adapters require the native binary.
+- **Native binary is x86-64 Linux only:** On other platforms, the Capy plugin falls back to a slower JS implementation in [`fallback/`](../fallback/) that redacts secrets only (and reads `[redact]` from `~/.config/bloodspill/config.toml` for pseudonym parity, while ignoring other config sections); other agent adapters require the native binary.
 
 ## Build from source
 

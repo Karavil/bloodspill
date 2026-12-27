@@ -86,9 +86,14 @@ export function loadKnownSecrets(
       if (line.length >= 16 && !line.startsWith("-----")) secrets.push({ label: name, value: line });
     }
   }
+  const extra = environment.BLOODSPILL_SESSION_KEY;
+  if (extra && !secrets.some((s) => s.label === "BLOODSPILL_SESSION_KEY" && s.value === extra)) {
+    secrets.push({ label: "BLOODSPILL_SESSION_KEY", value: extra });
+  }
   return secrets
-    .filter(({ value }) => isDistinctive(value))
-    .flatMap(({ label, value }) =>
-      listEncodings(value).map((form) => ({ label, value: Buffer.from(form).toString("latin1") })),
-    );
+    .filter(({ label, value }) => label === "BLOODSPILL_SESSION_KEY" ? value.length > 0 : isDistinctive(value))
+    .flatMap(({ label, value }) => {
+      const canonical = Buffer.from(value).toString("latin1");
+      return listEncodings(value).map((form) => ({ label, value: Buffer.from(form).toString("latin1"), canonical }));
+    });
 }

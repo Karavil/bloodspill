@@ -18,6 +18,11 @@ pub extern service System {
     fn syscall(number: i64, first: i64, second: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn execvp(file: std.ffi.CStr, @ptr arguments: [u64]) -> i32 fails { std.os.Errno } = "execvp";
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv";
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link";
+    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink";
     fn exit_now(status: i32) = "_exit";
 }
 

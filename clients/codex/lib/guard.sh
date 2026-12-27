@@ -5,8 +5,9 @@
 # source this file more than once: only the first time has an effect.
 
 case "$BLOODSPILL_GUARDED" in
-  "$$" | "$PPID") unset BLOODSPILL_GUARDED && bloodspill_active=$$ ;;
+  "$$" | "$PPID") unset BLOODSPILL_GUARDED bloodspill_session && bloodspill_active=$$ ;;
   *)
+    if [ -n "$1" ]; then bloodspill_session=$1; fi
     bloodspill_script=$BASH_EXECUTION_STRING$ZSH_EXECUTION_STRING
     if [ "$bloodspill_active" = "$$" ] || [ "$BLOODSPILL_UNHIDE" = 1 ] || [ "$CAPY_UNHIDE_SECRETS" = 1 ]; then
       :
@@ -28,12 +29,16 @@ case "$BLOODSPILL_GUARDED" in
         set -- "$BASH"
         if shopt -q login_shell && [ -n "$(compgen -A function)" ]; then set -- "$@" -l; fi
       fi
+      if [ -n "$bloodspill_session" ]; then
+        set -- --session "$bloodspill_session" "$@"
+      fi
+      unset bloodspill_session
       # Not a here-string, which needs a writable temporary directory. In eval,
       # because dash would refuse to read a file that holds this syntax.
       eval 'BLOODSPILL_GUARDED=$$ exec "${BLOODSPILL_BIN:-bloodspill}" exec "$@" 3< <(printf %s "$bloodspill_script")'
       echo "bloodspill: could not start, so this command did not run." >&2
       exit 126
     fi
-    unset bloodspill_script
+    unset bloodspill_script bloodspill_session
     ;;
 esac

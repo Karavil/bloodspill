@@ -20,6 +20,7 @@ pub struct Settings {
     rules: Vec<CustomRule>
     private_ips: bool
     model: ModelSettings
+    redact: RedactSettings
 }
 
 pub fn Settings.new() -> Settings {
@@ -29,6 +30,7 @@ pub fn Settings.new() -> Settings {
         rules: []
         private_ips: false
         model: ModelSettings { enabled: true, path: std.bytes.Bytes.new(), threshold: .None }
+        redact: RedactSettings {}
     }
 }
 
@@ -38,7 +40,7 @@ pub fn Settings.new() -> Settings {
 pub enum Author { User, Project }
 
 @derive(Copy, Eq)
-priv enum Section { Top, Allow, Ip, Model, Rule }
+priv enum Section { Top, Allow, Ip, Model, Redact, Rule }
 
 /// Turns on, and then off, the listed categories.
 pub fn Settings.apply(mut s: Settings, enable: u32, disable: u32) { s.categories = (s.categories | enable) & ~disable }
@@ -118,8 +120,9 @@ priv fn read_section(t: [u8], mut at: u64) -> Section fails { BadConfig } {
     if std.bytes.eq(name, "[allow]") { return .Allow }
     if std.bytes.eq(name, "[ip]") { return .Ip }
     if std.bytes.eq(name, "[model]") { return .Model }
+    if std.bytes.eq(name, "[redact]") { return .Redact }
     if std.bytes.eq(name, "[[rule]]") { return .Rule }
-    fail bad_at(t, from, "this section is unknown. The sections are [allow], [ip], [model], and [[rule]]")
+    fail bad_at(t, from, "this section is unknown. The sections are [allow], [ip], [model], [redact], and [[rule]]")
 }
 
 pub fn Settings.read_value(mut s: Settings, section: Section, key: str, t: [u8], mut at: u64, mut enable: u32, mut disable: u32) fails { BadConfig } {
@@ -166,6 +169,24 @@ pub fn Settings.read_value(mut s: Settings, section: Section, key: str, t: [u8],
             }
             if key == "threshold" {
                 s.model.threshold = .Some(read_fraction(t, mut at)?)
+                return
+            }
+        },
+        .Redact => {
+            if key == "mode" {
+                let mode = read_string(t, mut at)?
+                if std.bytes.eq(mode, "plain") {
+                    s.redact.mode = .Plain
+                    return
+                }
+                if std.bytes.eq(mode, "pseudonym") {
+                    s.redact.mode = .Pseudonym
+                    return
+                }
+                fail bad_at(t, from, "mode must be \"plain\" or \"pseudonym\"")
+            }
+            if key == "key_file" {
+                s.redact.key_file = read_string(t, mut at)?
                 return
             }
         },

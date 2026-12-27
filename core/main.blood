@@ -1,7 +1,7 @@
 namespace bloodspill
 
 const MAX_MODEL: u64 = 4194304
-const VERSION: str = "0.2.1"
+const VERSION: str = "0.3.0"
 const HELP: str = "bloodspill hides secrets and personal data in text.\n
 Usage:
   bloodspill [options]              read stdin, write the redacted text to stdout
@@ -10,15 +10,20 @@ Usage:
   bloodspill exec [options] SHELL [ARGS]
                                     run the script from file 3 in SHELL with redacted output\n
 Options:
-  --config PATH        use this config file instead of the user's and the project's
-  --enable LIST        also hide these categories, such as pii or pii.email,pii.phone
-  --disable LIST       do not hide these categories
-  --categories LIST    hide only these categories
-  --no-model           use only the rules, not the built-in neural network
+  --config PATH            use this config file instead of the user's and the project's
+  --enable LIST            also hide these categories, such as pii or pii.email,pii.phone
+  --disable LIST           do not hide these categories
+  --categories LIST        hide only these categories
+  --no-model               use only the rules, not the built-in neural network
+  --pseudonym              append a session-keyed 8-hex hash tag ([REDACTED:TYPE#xxxxxxxx])
+  --no-pseudonym           use plain [REDACTED:TYPE] tags even when config enables pseudonyms
+  --session ID             share one session key file for ID when pseudonym mode is enabled
+  --session-key-file PATH  use or atomically create a 0600 session key file at PATH
   --version, --help\n
 Config files: ~/.config/bloodspill/config.toml, then .bloodspill.toml in the project.
 Environment: BLOODSPILL_CONFIG, BLOODSPILL_CATEGORIES, BLOODSPILL_DISABLE, BLOODSPILL_MODEL,
-BLOODSPILL_NO_MODEL=1, and BLOODSPILL_UNHIDE=1 to pass everything through.\n
+BLOODSPILL_NO_MODEL=1, BLOODSPILL_PSEUDONYM=1, BLOODSPILL_SESSION, BLOODSPILL_SESSION_KEY,
+BLOODSPILL_SESSION_KEY_FILE, and BLOODSPILL_UNHIDE=1 to pass everything through.\n
 Categories:
 "
 
@@ -35,11 +40,18 @@ priv fn build_help() -> str {
     help
 }
 
-priv fn load_redactor(o: Options, environment: Vec<std.bytes.Bytes>) -> Redactor needs { System, std.sys.Fs } fails { BadOption } {
+priv fn load_redactor(o: Options, environment: Vec<std.bytes.Bytes>) -> Redactor needs { System, std.sys.Fs, std.sys.Random } fails { std.os.Errno, BadOption } {
     let Loaded { settings, warnings } = load_settings(o, environment)
     if o.config is .Some(_) && warnings.len() > 0 { fail BadOption { reason: warnings[0].clone() } }
     for warning in warnings { let _ = write_all(2, "bloodspill: $warning\n") }
+    let pseudonym = resolve_pseudonymizer(o, settings, environment)?
     let known = if settings.categories & SECRETS_ENV != 0 { load_known_secrets(environment, CAPY_DIRECTORY) } else { KnownSecrets.new() }
+    // Never allow BLOODSPILL_SESSION_KEY itself to leak back if present in environment.
+    let env_key = read_variable(environment, "BLOODSPILL_SESSION_KEY")
+    if env_key.len() > 0 {
+        known.add("BLOODSPILL_SESSION_KEY", env_key)
+        known.index()
+    }
     let neural: Option<Neural> = .None
     if settings.model.enabled {
         neural = try { .Some(load_neural(settings.model)?) } catch {
@@ -51,6 +63,7 @@ priv fn load_redactor(o: Options, environment: Vec<std.bytes.Bytes>) -> Redactor
         }
     }
     let r = Redactor.new(move settings, move known)
+    r.sink.pseudonym = move pseudonym
     r.neural = move neural
     r
 }
@@ -101,7 +114,7 @@ priv fn report(mode: Mode, is_off: bool, mut r: Redactor) -> i32 needs { System 
     0
 }
 
-priv fn run_shell(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, BadOption } {
+priv fn run_shell(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.os.Errno, BadOption } {
     if o.rest.len() == 0 { fail BadOption { reason: "exec needs a shell, such as /bin/bash" } }
     let program = Program { arguments: [] }
     for argument in o.rest { program.arguments.push(argument.clone()) }
@@ -112,24 +125,24 @@ priv fn run_shell(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { 
     run_redacted(program, mut r)?
 }
 
-priv fn attach(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, BadOption } {
+priv fn attach(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.os.Errno, BadOption } {
     let shell: u64 = 0
     if o.rest.len() == 1 { shell = std.num.parse_u64(o.rest[0].to_str() ?? "") ?? 0 }
     if shell == 0 { fail BadOption { reason: "attach needs the process ID of the shell" } }
     if is_unhidden(environment) { return 0 }
+    let r = load_redactor(o, environment)?
     match move split_from_shell(shell.to_i32())? {
         .Shell(code) => {
             let _ = write_all(1, code)
         },
         .Background { relays, source } => {
-            let r = load_redactor(o, environment)?
             run_relays(mut relays, move source, mut r)
         },
     }
     0
 }
 
-priv fn run(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, BadOption } {
+priv fn run(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.os.Errno, BadOption } {
     match o.mode {
         .Version => {
             let _ = write_all(1, "bloodspill $VERSION\n")
@@ -154,11 +167,11 @@ priv fn run(o: Options, environment: Vec<std.bytes.Bytes>) -> i32 needs { System
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
     provide { System } { run_program().to_u8() }
 }
 
-priv fn run_program() -> i32 needs { System, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+priv fn run_program() -> i32 needs { System, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let environment = std.os.environ_bytes()
     try { run(read_options(std.os.args_bytes())?, environment)? } catch {
         BadOption { reason } => {

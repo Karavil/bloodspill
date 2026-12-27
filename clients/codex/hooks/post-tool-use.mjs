@@ -12,7 +12,8 @@ function toText(response) {
 }
 
 const event = JSON.parse(readFileSync(0, "utf8"));
-const redacted = await redactValue(event.tool_response, event.cwd);
+const session = event.session_id ? "codex:" + event.session_id : undefined;
+const redacted = await redactValue(event.tool_response, event.cwd, session);
 
 if (JSON.stringify(redacted) !== JSON.stringify(event.tool_response)) {
   console.log(JSON.stringify({ continue: false, stopReason: toText(redacted) }));

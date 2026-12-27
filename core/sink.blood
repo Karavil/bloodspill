@@ -2,7 +2,7 @@ namespace bloodspill
 
 pub struct Tally { label: std.bytes.Bytes, count: u64 }
 
-/// Collects a copy of the text with some ranges replaced by [REDACTED:LABEL].
+/// Collects a copy of the text with some ranges replaced by [REDACTED:LABEL] (or [REDACTED:LABEL#xxxxxxxx]).
 pub struct Sink {
     out: std.bytes.Bytes
     copied: u64
@@ -10,10 +10,11 @@ pub struct Sink {
     counts: bool
     tallies: Vec<Tally>
     allow: Allow
+    pseudonym: Option<Pseudonymizer>
 }
 
 pub fn Sink.new(move allow: Allow) -> Sink {
-    Sink { out: std.bytes.Bytes.new(), copied: 0, changed: false, counts: true, tallies: [], allow: move allow }
+    Sink { out: std.bytes.Bytes.new(), copied: 0, changed: false, counts: true, tallies: [], allow: move allow, pseudonym: .None }
 }
 
 priv fn is_allowed(allow: Allow, value: [u8]) -> bool {
@@ -26,16 +27,30 @@ priv fn is_allowed(allow: Allow, value: [u8]) -> bool {
     false
 }
 
-/// Replaces t[from..to], unless the user allows that value. Calls must move forward in the text.
-pub fn Sink.hide(mut s: Sink, t: [u8], from: u64, to: u64, label: [u8]) {
+/// Appends `[REDACTED:LABEL]` or `[REDACTED:LABEL#xxxxxxxx]` (using `canonical` for the tag) to `out`.
+pub fn Sink.push_mark(s: Sink, label: [u8], canonical: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("[REDACTED:")
+    out.push_bytes(label)
+    if s.pseudonym is .Some(p) { p.push_tag(label, canonical, mut out) }
+    out.push_byte(']')
+}
+
+/// Replaces t[from..to], unless the user allows that value, hashing `canonical` when pseudonym mode is on.
+pub fn Sink.hide_canonical(mut s: Sink, t: [u8], from: u64, to: u64, label: [u8], canonical: [u8]) {
     if is_allowed(s.allow, t[from..to]) { return }
     s.out.push_bytes(t[s.copied..from])
     s.out.push_str("[REDACTED:")
     s.out.push_bytes(label)
+    if s.pseudonym is .Some(p) { p.push_tag(label, canonical, mut s.out) }
     s.out.push_byte(']')
     s.copied = to
     s.changed = true
     if s.counts { s.tally(label) }
+}
+
+/// Replaces t[from..to], unless the user allows that value. Calls must move forward in the text.
+pub fn Sink.hide(mut s: Sink, t: [u8], from: u64, to: u64, label: [u8]) {
+    s.hide_canonical(t, from, to, label, t[from..to])
 }
 
 pub fn Sink.tally(mut s: Sink, label: [u8]) {

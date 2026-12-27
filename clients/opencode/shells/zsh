@@ -19,6 +19,13 @@ done
 command=$2
 shift 2
 
+if [ -n "$BLOODSPILL_SESSION" ]; then
+  bloodspill_session=$BLOODSPILL_SESSION
+  unset BLOODSPILL_SESSION
+  exec "${BLOODSPILL_BIN:-bloodspill}" exec --session "$bloodspill_session" "$BLOODSPILL_SHELL" "$@" 3<<END_OF_COMMAND
+$command
+END_OF_COMMAND
+fi
 exec "${BLOODSPILL_BIN:-bloodspill}" exec "$BLOODSPILL_SHELL" "$@" 3<<END_OF_COMMAND
 $command
 END_OF_COMMAND

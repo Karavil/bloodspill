@@ -1,6 +1,6 @@
 # Bloodspill for coding agents
 
-These adapters connect the bloodspill command to Claude Code, OpenAI Codex, OpenCode, and Pi. Secrets in tool output become `[REDACTED:TYPE]` before the model reads them. Commands still run with the real values.
+These adapters connect the bloodspill command to Claude Code, OpenAI Codex, OpenCode, and Pi. Secrets in tool output become `[REDACTED:TYPE]` (or `[REDACTED:TYPE#xxxxxxxx]` when pseudonym mode is enabled) before the model reads them. Commands still run with the real values, and each adapter passes its session identifier automatically so shell commands and other tool results share one pseudonym key per session.
 
 The adapters hold no detection rules. They call the `bloodspill` on your `PATH`, so one configuration file covers every agent. They have no npm dependencies.
 

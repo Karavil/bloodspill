@@ -1,6 +1,6 @@
 {
   "name": "bloodspill",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Redacts database URLs, API tokens, private keys, and other secrets from bash output, and personal data if you turn it on. Start a command with BLOODSPILL_UNHIDE=1 to see raw output.",
   "extensions": {
     "ai.capy": {

@@ -66,6 +66,10 @@ pattern = 'ORD-\d{6}'
 label = "PROJECT"
 values = ["Falcon", "Osprey"]
 
+[redact]
+mode = "pseudonym"                  # "plain" (default) or "pseudonym"
+# key_file = "~/.cache/bloodspill/team.key"  # optional shared key file
+
 [model]
 enabled = true
 threshold = 0.5
@@ -74,10 +78,20 @@ threshold = 0.5
 ### Fields
 
 - **`enable` / `disable`:** Lists of categories or group shorthands (`secrets`, `pii`, `all`, `custom`).
+- **`[redact]`:** Trusted user config only. `mode = "plain"` (default) emits `[REDACTED:TYPE]` with zero disk I/O. `mode = "pseudonym"` emits `[REDACTED:TYPE#xxxxxxxx]` using a 32-bit truncated HMAC-SHA256 keyed per session. Optional `key_file` points to a `0600` key file (auto-created if missing, supports `~/`) when you want separate sessions or subagents to share one pseudonym namespace.
 - **`[allow]`:** Keeps matching text readable. `values` and `patterns` must match the entire candidate value. `domains` covers email addresses and URL passwords at that domain and its subdomains.
 - **`[ip]`:** Setting `private = true` also hides private, loopback, and version-like addresses (when `pii.ip` is enabled).
 - **`[[rule]]`:** Requires a `label` made of `A-Z`, `0-9`, and `_`, plus either a `pattern` or a `values` list (each value at least 4 characters).
 - **`[model]`:** Disable the neural network with `enabled = false`, load custom weights with `path = "/path/to/model.bsml"`, or override per-class thresholds with `threshold`. Omit `threshold` to use the thresholds embedded in the BSML file.
+
+### Pseudonym mode
+
+When `mode = "pseudonym"` is enabled in `~/.config/bloodspill/config.toml` (or via `BLOODSPILL_PSEUDONYM=1` or `--pseudonym`), every redacted span is tagged with the first 8 lowercase hex characters of `HMAC-SHA256(session_key, LABEL || 0x00 || normalized_value)`:
+
+- **Per-category normalization** so equivalent spellings correlate: `EMAIL` and `IP_ADDRESS` trim and lowercase ASCII; `SSN` and `CREDIT_CARD` strip non-digits; `PHONE` strips non-digits and prefixes 10-digit North American numbers (`[2-9]XX[2-9]XXXXXX`) with `1` so `(415) 555-2671`, `415-555-2671`, and `+1 415 555 2671` match; `PII` trims, collapses ASCII whitespace, and lowercases ASCII; secrets and custom rules trim whitespace and stay case-sensitive.
+- **Canonical known-secret tagging:** a secret from the environment or credential files produces the same hash whether it appears raw, JSON-escaped, URL-encoded, or base64-encoded.
+- **Key resolution order:** `--session-key-file` > `BLOODSPILL_SESSION_KEY_FILE` > `[redact] key_file` > `BLOODSPILL_SESSION_KEY` > `--session` > `BLOODSPILL_SESSION` > ephemeral per-process CSPRNG key. All official agent adapters (Capy, Claude Code, Codex, OpenCode, and Pi) pass `--session` automatically so separate commands and tool calls inside one session correlate with zero manual flags, while a new session generates a fresh random key.
+- **Counts stay grouped:** `--check` and `--json` counts remain keyed by base `LABEL`, not per hash.
 
 ### Pattern syntax
 
@@ -90,9 +104,9 @@ Later sources override earlier ones:
 1. Built-in defaults
 2. User config (`~/.config/bloodspill/config.toml`)
 3. Project config (`.bloodspill.toml`)
-4. Environment variables (`BLOODSPILL_CATEGORIES`, `BLOODSPILL_DISABLE`, `BLOODSPILL_MODEL`, `BLOODSPILL_NO_MODEL`)
-5. Command-line flags (`--categories`, `--enable`, `--disable`, `--no-model`)
+4. Environment variables (`BLOODSPILL_CATEGORIES`, `BLOODSPILL_DISABLE`, `BLOODSPILL_MODEL`, `BLOODSPILL_NO_MODEL`, `BLOODSPILL_PSEUDONYM`, `BLOODSPILL_SESSION`, `BLOODSPILL_SESSION_KEY`, `BLOODSPILL_SESSION_KEY_FILE`)
+5. Command-line flags (`--categories`, `--enable`, `--disable`, `--no-model`, `--pseudonym`, `--no-pseudonym`, `--session`, `--session-key-file`)
 
-**Project configs cannot weaken redaction.** Because a cloned repository may be untrusted, `.bloodspill.toml` may only set `enable`, `[ip]`, and `[[rule]]`. To trust a file completely (including `disable`, `[allow]`, and `[model]`), pass it via `BLOODSPILL_CONFIG` or `--config`.
+**Project configs cannot weaken redaction or configure pseudonym keys.** Because a cloned repository may be untrusted, `.bloodspill.toml` may only set `enable`, `[ip]`, and `[[rule]]`. `[redact]` (`mode` and `key_file`) is rejected in `.bloodspill.toml` so a repo cannot point bloodspill at an attacker-chosen key file or alter correlation policy. To trust a file completely (including `disable`, `[allow]`, `[redact]`, and `[model]`), pass it via `BLOODSPILL_CONFIG` or `--config`.
 
 A syntax or validation error in an auto-loaded config file prints one warning line to stderr naming the file and line number. Settings parsed above that line remain active. For full CLI flags and environment variables, see [CLI.md](CLI.md).

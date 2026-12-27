@@ -103,7 +103,7 @@ describe("OpenCode 1", async () => {
 
   test("a bash command gets the guard line, unless the flag is set", async () => {
     const { command } = await before("bash", { command: "echo " + TOKEN });
-    assert.match(command, /^\. '.*\/guard\.sh'\necho /);
+    assert.match(command, /^\. '.*\/guard\.sh' 'opencode:\d+'\necho /);
     assert.match(run("bash", ["-c", command]).stdout, REDACTED);
     assert.equal((await before("bash", { command: RAW })).command, RAW);
     assert.match((await before("bash", { command: "grep BLOODSPILL_UNHIDE=1 x" })).command, /guard\.sh/);

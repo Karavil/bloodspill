@@ -1,5 +1,6 @@
 import { isReadable } from "./judge-value.ts";
-import type { Redact } from "./redact.ts";
+import { createPseudonymTagger } from "./pseudonym.ts";
+import type { Mark, Redact } from "./redact.ts";
 
 const MAX_PARTIAL = 256 * 1024;
 const MAX_HELD = 4 * 1024 * 1024;
@@ -18,8 +19,12 @@ const MAY_HOLD_SECRET = /:\/\/|key|token|secret|passw?|pwd|bearer|basic|cookie|a
 export class RedactingStream {
   private partial = "";
   private keyState: "none" | "header" | "body" = "none";
+  private keyBody = "";
+  private readonly markKey: Mark | undefined;
 
-  constructor(private readonly redact: Redact) {}
+  constructor(private readonly redact: Redact, pseudonymKey?: Buffer) {
+    this.markKey = pseudonymKey ? createPseudonymTagger(pseudonymKey) : undefined;
+  }
 
   push(chunk: Buffer): Buffer {
     const text = this.partial + chunk.toString("latin1");
@@ -40,8 +45,15 @@ export class RedactingStream {
     return Buffer.from(ready, "latin1");
   }
 
+  private flushKeyBody(): string {
+    if (this.keyBody === "" || !this.markKey) return "";
+    const out = this.markKey("PRIVATE_KEY", this.keyBody) + "\n";
+    this.keyBody = "";
+    return out;
+  }
+
   end(): Buffer {
-    const output = this.redactLines(this.partial);
+    const output = this.redactLines(this.partial) + this.flushKeyBody();
     this.partial = "";
     return Buffer.from(output, "latin1");
   }
@@ -71,6 +83,7 @@ export class RedactingStream {
     for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
       const isHidden = this.keyState !== "none" && this.isKeyLine(line);
       if (!isHidden) {
+        if (this.keyState === "body") output += this.flushKeyBody();
         plain += line;
         this.keyState = KEY_BEGIN.test(line) ? "header" : "none";
         continue;
@@ -80,9 +93,11 @@ export class RedactingStream {
         continue;
       }
       if (this.keyState === "header") {
-        output += this.redact(plain) + "[REDACTED:PRIVATE_KEY]\n";
+        output += this.redact(plain);
         plain = "";
+        if (!this.markKey) output += "[REDACTED:PRIVATE_KEY]\n";
       }
+      if (this.markKey && this.keyBody.length < 65536) this.keyBody += line;
       this.keyState = "body";
     }
     return output + this.redact(plain);

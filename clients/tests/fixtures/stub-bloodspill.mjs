@@ -17,8 +17,10 @@ const redact = (text) =>
         .replace(/(password=)[^\s"&]+/g, "$1[REDACTED:PASSWORD]")
         .replace(/[\w.]+@[\w.-]+/g, (email) => (hidesEmail ? "[REDACTED:EMAIL]" : email));
 
+let rest = args.slice(1);
+while (rest[0] === "--session" || rest[0] === "--session-key-file") rest = rest.slice(2);
 if (args[0] === "exec") {
-  const [shell, ...shellArgs] = args.slice(1);
+  const [shell, ...shellArgs] = rest;
   const child = spawn(shell, [...shellArgs, "-c", readFileSync(3, "utf8")], { stdio: ["inherit", "pipe", "pipe"] });
   for (const name of ["stdout", "stderr"]) {
     child[name].on("data", (chunk) => process[name].write(redact(chunk.toString())));

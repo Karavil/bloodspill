@@ -7,7 +7,8 @@ const { command } = event.tool_input;
 
 if (typeof command === "string") {
   let updated = command;
-  if (!existsSync(guardedSessionFile(event.session_id))) updated = guardCommand(command);
+  const session = event.session_id ? "claude-code:" + event.session_id : undefined;
+  if (!existsSync(guardedSessionFile(event.session_id))) updated = guardCommand(command, session);
   else if (hasUnhideFlag(command)) updated = "# " + unhideMark(event.session_id) + "\n" + command;
   if (updated !== command) {
     const updatedInput = { ...event.tool_input, command: updated };
